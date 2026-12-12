@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         黄金矿工引导线
 // @namespace    gold-miner-guide
-// @version      1.1
+// @version      1.2
 // @description  给黄金矿工(双人版)的钩子加上红色瞄准引导线
 // @match        https://*.easygame.tw/*
 // @match        https://cn.pigame.cc/game/gold-miner-2-player*
@@ -13,14 +13,38 @@
   'use strict';
   const W = window;
   if (W.__goldMinerGuide) return;
-  W.__goldMinerGuide = '1.1';
+  W.__goldMinerGuide = '1.2';
+
+  // 调试/统计 (可选): window.__goldMinerGuideStats
+  const stats = { frames: 0, ms: 0, maxMs: 0, lastMs: 0, rays: [] };
+  W.__goldMinerGuideStats = stats;
 
   // ---------------------------------------------------------------------
-  // 1. 让 WebGL 画布保留绘制缓冲 (Unity 默认 preserveDrawingBuffer:false,
-  //    一帧合成后缓冲就被清空, 脚本读到的是全透明 => 没有引导线)
+  // 1. 让 WebGL 画布保留绘制缓冲, 并记录"本帧游戏有没有绘制"
   // ---------------------------------------------------------------------
   const GL_TYPES = { webgl: 1, webgl2: 1, 'experimental-webgl': 1 };
   const glCanvases = new Set();
+  const hookedProtos = new Set();
+  let glHooked = false;   // 是否已经挂上了 draw 调用钩子
+  let glDirty = false;    // 自上次处理以来, 游戏是否绘制过
+  let microQueued = false;
+
+  function hookDrawProto(gl) {
+    const proto = gl && Object.getPrototypeOf(gl);
+    if (!proto || hookedProtos.has(proto)) return;
+    hookedProtos.add(proto);
+    ['drawElements', 'drawArrays', 'drawElementsInstanced', 'drawArraysInstanced'].forEach((name) => {
+      const orig = proto[name];
+      if (typeof orig !== 'function') return;
+      proto[name] = function () {
+        glDirty = true;
+        if (!microQueued) { microQueued = true; queueMicrotask(flushMicro); }
+        return orig.apply(this, arguments);
+      };
+    });
+    glHooked = true;
+  }
+
   function hookGetContext(proto) {
     if (!proto || !proto.getContext || proto.getContext.__gmHooked) return;
     const orig = proto.getContext;
@@ -29,7 +53,9 @@
         attrs = Object.assign({}, attrs || {}, { preserveDrawingBuffer: true });
         try { glCanvases.add(this); } catch (e) {}
       }
-      return orig.call(this, type, attrs);
+      const c = orig.call(this, type, attrs);
+      if (GL_TYPES[type] && c) { try { hookDrawProto(c); } catch (e) {} }
+      return c;
     };
     hooked.__gmHooked = true;
     proto.getContext = hooked;
@@ -37,33 +63,49 @@
   hookGetContext(W.HTMLCanvasElement && W.HTMLCanvasElement.prototype);
   hookGetContext(W.OffscreenCanvas && W.OffscreenCanvas.prototype);
 
+  // 事后注入: 画布可能已经创建, 直接从现有画布拿到上下文并挂 draw 钩子
+  function hookExistingCanvases() {
+    if (glHooked) return;
+    try {
+      document.querySelectorAll('canvas').forEach((cv) => {
+        if (glHooked || cv.id === 'gold-guide-overlay') return;
+        let gl = null;
+        try { gl = cv.getContext('webgl2') || cv.getContext('webgl'); } catch (e) {}
+        if (gl) { glCanvases.add(cv); hookDrawProto(gl); }
+      });
+    } catch (e) {}
+  }
+
   // ---------------------------------------------------------------------
-  // 2. 在每个 requestAnimationFrame 回调"之后"抓帧. 这样即使脚本是游戏启动后
-  //    才注入 (控制台粘贴, 或 preserveDrawingBuffer 没生效), 也能在游戏渲染完、
-  //    浏览器清空缓冲之前读到画面.
+  // 2. 包装 requestAnimationFrame: 在每个回调之后检查是否需要处理
   // ---------------------------------------------------------------------
   const rawRAF = W.requestAnimationFrame.bind(W);
-  let afterFrame = function () {};
+  let lastGameRafAt = 0;
   W.requestAnimationFrame = function (cb) {
     return rawRAF(function (t) {
+      lastGameRafAt = performance.now();
       try {
         return cb.apply(this, arguments);
       } finally {
-        try { afterFrame(t); } catch (e) {}
+        try { afterCallback(); } catch (e) {}
       }
     });
   };
 
   const NORM_W = 640; // 统一缩放到固定宽度再检测, 与屏幕分辨率/DPR 无关
+  const CROP = 0.45;  // 只拷贝顶部这部分高度 (矿工和摆动的钩子都在这里)
 
   let game = null;
   let overlay = null;
   let octx = null;
   const off = document.createElement('canvas');
   const ctx = off.getContext('2d', { willReadFrequently: true });
-  const smooth = new Map();
-  let lastDoneT = -1;
+  const lastAng = new Map();
   let lastFoundAt = 0;
+
+  // 缓存的矿工位置 (关卡内不动)
+  let cache = null; // { gw, gh, list: [{m, pivot, key}] }
+  let sinceRefresh = 0;
 
   function isVisibleCanvas(c) {
     if (!c || c === overlay || c === off || !c.isConnected) return false;
@@ -72,7 +114,6 @@
   }
   function pickGameCanvas() {
     if (game && isVisibleCanvas(game)) {
-      // 画布还在, 仍需防止出现更大的新画布
       if (!glCanvases.size || glCanvases.has(game)) return game;
     }
     let best = null, bestArea = 0;
@@ -114,9 +155,9 @@
   }
 
   // 以下阈值全部按 640 宽的归一化图像标定
-  function findMiners(data, w, h) {
+  function findMiners(data, w, h, fullH) {
     const cols = [];
-    const yMax = Math.min(h, Math.floor(h * 0.45));
+    const yMax = Math.min(h, Math.floor((fullH || h) * 0.45));
     for (let x = 0; x < w; x++) {
       let cnt = 0, ymin = h, ymax = 0;
       for (let y = 0; y < yMax; y++) {
@@ -140,7 +181,10 @@
     if (cur.length) groups.push(cur);
     const merged = [];
     for (const g of groups) {
-      if (merged.length && g[0][0] - merged[merged.length - 1][merged[merged.length - 1].length - 1][0] <= 6) {
+      // 同一个矿工的蓝色背景可能被中间的绞盘/身体分成两段 (间隙可达 ~12px),
+      // 而两个矿工之间的间隙更大; 合并时限制合并后的总宽度, 避免把两个矿工并成一个
+      const last = merged.length ? merged[merged.length - 1] : null;
+      if (last && g[0][0] - last[last.length - 1][0] <= 10 && g[g.length - 1][0] - last[0][0] <= 100) {
         merged[merged.length - 1].push(...g);
       } else merged.push(g.slice());
     }
@@ -177,13 +221,27 @@
     return { x: sx / n, y: sy / n };
   }
 
+  // 缓存有效性快速检查: 矿工蓝色背景是否还在
+  function minerStillThere(data, w, h, m) {
+    let blue = 0, total = 0;
+    const step = 2;
+    for (let y = Math.max(0, m.y0); y <= Math.min(h - 1, m.y1); y += step) {
+      for (let x = m.x0; x <= m.x1; x += step) {
+        const i = (y * w + x) * 4;
+        total++;
+        if (isBlue(data[i], data[i + 1], data[i + 2])) blue++;
+      }
+    }
+    return total > 0 && blue / total > 0.25;
+  }
+
   function clawOf(data, w, h, m, pivot) {
     const bw = m.x1 - m.x0 + 1;
     const bh = m.y1 - m.y0 + 1;
-    const yA = Math.min(h - 1, Math.floor(m.y1 + bh * 0.16));
-    const yB = Math.min(h - 1, Math.floor(m.y1 + bh * 0.55));
-    const xA = Math.max(0, Math.floor(pivot.x - bw * 0.72));
-    const xB = Math.min(w - 1, Math.floor(pivot.x + bw * 0.72));
+    const yA = Math.min(h - 1, Math.floor(m.y1 + bh * 0.08));
+    const yB = Math.min(h - 1, Math.floor(m.y1 + bh * 0.62));
+    const xA = Math.max(0, Math.floor(pivot.x - bw * 0.95));
+    const xB = Math.min(w - 1, Math.floor(pivot.x + bw * 0.95));
     let sx = 0, sy = 0, n = 0;
     for (let y = yA; y <= yB; y++) {
       let row = 0;
@@ -191,7 +249,7 @@
         const i = (y * w + x) * 4;
         if (isMetal(data[i], data[i + 1], data[i + 2])) row++;
       }
-      if (row > bw * 0.45) continue;
+      if (row > bw * 0.45) continue; // 横向的地面边框线
       for (let x = xA; x <= xB; x++) {
         const i = (y * w + x) * 4;
         if (isMetal(data[i], data[i + 1], data[i + 2])) { sx += x; sy += y; n++; }
@@ -201,9 +259,13 @@
     return { x: sx / n, y: sy / n, n };
   }
 
+  let lastRect = '';
   function placeOverlay() {
     const r = game.getBoundingClientRect();
     const dpr = W.devicePixelRatio || 1;
+    const sig = r.left + ',' + r.top + ',' + r.width + ',' + r.height + ',' + dpr;
+    if (sig === lastRect && overlay.isConnected) return;
+    lastRect = sig;
     overlay.style.left = r.left + 'px';
     overlay.style.top = r.top + 'px';
     overlay.style.width = r.width + 'px';
@@ -216,12 +278,14 @@
     }
   }
 
-  function drawRay(px, py, ux, uy) {
+  const COLOR_P1 = 'rgba(255, 45, 45, 0.95)';   // 左边矿工: 亮红
+  const COLOR_P2 = 'rgba(0, 225, 255, 0.95)';   // 右边矿工: 亮青
+  function drawRay(px, py, ux, uy, color) {
     const w = overlay.width, h = overlay.height;
     const t = Math.max(w, h) * 2;
     octx.save();
     octx.lineCap = 'round';
-    octx.strokeStyle = 'rgba(255, 40, 40, 0.95)';
+    octx.strokeStyle = color || COLOR_P1;
     octx.lineWidth = Math.max(2, Math.round(w / 640));
     octx.setLineDash([Math.max(8, w / 90), Math.max(6, w / 120)]);
     octx.beginPath();
@@ -231,82 +295,140 @@
     octx.restore();
   }
 
+  function clearLines() {
+    if (overlay && octx) octx.clearRect(0, 0, overlay.width, overlay.height);
+    lastAng.clear();
+    cache = null;
+  }
+
   // 返回 true 表示这一帧已成功识别 (找到了矿工)
   function process() {
+    const t0 = performance.now();
     game = pickGameCanvas();
     if (!game) return false;
     ensureOverlay();
     placeOverlay();
     const offW = NORM_W;
     const offH = Math.max(1, Math.round(NORM_W * game.height / game.width));
-    if (off.width !== offW || off.height !== offH) {
+    const cropH = Math.max(1, Math.min(offH, Math.round(offH * CROP)));
+    if (off.width !== offW || off.height !== cropH) {
       off.width = offW;
-      off.height = offH;
+      off.height = cropH;
+      cache = null;
     }
     try {
-      ctx.clearRect(0, 0, offW, offH);
-      ctx.drawImage(game, 0, 0, offW, offH);
+      // 只拷贝顶部 CROP 部分
+      ctx.drawImage(game, 0, 0, game.width, Math.round(game.height * CROP), 0, 0, offW, cropH);
     } catch (e) {
       return false;
     }
-    const readH = Math.min(offH, Math.floor(offH * 0.55));
     let data;
     try {
-      data = ctx.getImageData(0, 0, offW, readH).data;
+      data = ctx.getImageData(0, 0, offW, cropH).data;
     } catch (e) {
       return false;
     }
-    const miners = findMiners(data, offW, readH);
-    if (!miners.length) return false;
+    const readH = cropH;
+
+    // 判断是否需要重新检测矿工
+    let refresh = !cache || cache.gw !== game.width || cache.gh !== game.height || sinceRefresh >= 25;
+    if (!refresh) {
+      for (const e of cache.list) {
+        if (!minerStillThere(data, offW, readH, e.m)) { refresh = true; break; }
+      }
+    }
+    if (refresh) {
+      sinceRefresh = 0;
+      const miners = findMiners(data, offW, readH, offH);
+      if (!miners.length) { cache = null; return false; }
+      cache = {
+        gw: game.width, gh: game.height,
+        list: miners.map((m, idx) => ({
+          m, pivot: spoolOf(data, offW, readH, m),
+          key: idx + ':' + Math.round((m.x0 + m.x1) / 20),
+        })),
+      };
+    } else {
+      sinceRefresh++;
+    }
 
     const sx = overlay.width / offW;
     const sy = overlay.height / offH;
     const rays = [];
     const seen = new Set();
-    miners.forEach((m, idx) => {
-      const pivot = spoolOf(data, offW, readH, m);
-      const claw = clawOf(data, offW, readH, m, pivot);
-      const key = idx + ':' + Math.round((m.x0 + m.x1) / 20);
-      seen.add(key);
+    for (const e of cache.list) {
+      const claw = clawOf(data, offW, readH, e.m, e.pivot);
+      seen.add(e.key);
       let ang = null;
       if (claw) {
-        const dx = claw.x - pivot.x;
-        const dy = claw.y - pivot.y;
+        const dx = claw.x - e.pivot.x;
+        const dy = claw.y - e.pivot.y;
         if (dy > 2) ang = Math.atan2(dx, dy);
       }
-      const prev = smooth.get(key);
+      // 不做平滑: 直接用当前帧检测到的角度; 只有本帧没检测到钩子时才沿用上一帧
       if (ang == null) {
-        if (prev) ang = prev.ang;
-        else return;
-      } else if (prev) {
-        ang = prev.ang * 0.35 + ang * 0.65;
+        if (lastAng.has(e.key)) ang = lastAng.get(e.key);
+        else continue;
       }
-      smooth.set(key, { ang, pivot });
-      rays.push([pivot.x * sx, pivot.y * sy, Math.sin(ang), Math.cos(ang)]);
-    });
-    for (const k of [...smooth.keys()]) if (!seen.has(k)) smooth.delete(k);
+      lastAng.set(e.key, ang);
+      rays.push([e.pivot.x * sx, e.pivot.y * sy, Math.sin(ang), Math.cos(ang), e.m.x0, cache.list.length]);
+    }
+    for (const k of [...lastAng.keys()]) if (!seen.has(k)) lastAng.delete(k);
     if (!rays.length) return false;
     octx.clearRect(0, 0, overlay.width, overlay.height);
-    rays.forEach((r) => drawRay(r[0], r[1], r[2], r[3]));
+    // 按横坐标区分左右矿工: 两人时左边亮红、右边亮青; 单人亮红
+    const order = rays.map((r, i) => i).sort((a, b) => rays[a][4] - rays[b][4]);
+    rays.forEach((r, i) => {
+      const color = r[5] > 1 && order.indexOf(i) > 0 ? COLOR_P2 : COLOR_P1;
+      drawRay(r[0], r[1], r[2], r[3], color);
+    });
+
+    const dt = performance.now() - t0;
+    stats.frames++; stats.ms += dt; stats.lastMs = dt; if (dt > stats.maxMs) stats.maxMs = dt;
+    stats.rays = rays.map((r) => [Math.round(r[0]), Math.round(r[1]), +(Math.atan2(r[2], r[3]) * 180 / Math.PI).toFixed(2)]);
     return true;
   }
 
-  afterFrame = function (t) {
-    if (t === lastDoneT) return; // 本帧已经成功处理过
-    if (process()) {
-      lastDoneT = t;
+  function runProcess() {
+    let ok = false;
+    try { ok = process(); } catch (e) { ok = false; }
+    if (ok) {
       lastFoundAt = performance.now();
-    } else if (overlay && octx && performance.now() - lastFoundAt > 700) {
-      // 超过 0.7 秒没有识别到矿工 (菜单/过场), 清掉旧的线
-      octx.clearRect(0, 0, overlay.width, overlay.height);
-      smooth.clear();
+    } else if (overlay && octx && performance.now() - lastFoundAt > 300) {
+      // 超过 0.3 秒没有识别到矿工 (菜单/商店/过场), 清掉旧的线
+      clearLines();
     }
-  };
+  }
 
-  // 保证即使游戏自己不再请求动画帧, 也会有心跳
+  function flushMicro() {
+    microQueued = false;
+    if (glDirty) {
+      glDirty = false;
+      runProcess();
+    }
+  }
+
+  function afterCallback() {
+    if (glHooked) {
+      // 只有游戏在本回调里绘制过才处理 => 处理的一定是刚画好的当前帧
+      if (glDirty) { glDirty = false; runProcess(); }
+    } else {
+      runProcess();
+    }
+  }
+
+  // 心跳: 用原始 rAF, 不经过包装; 仅在游戏自己长时间没有 rAF 时兜底
   (function heartbeat() {
-    W.requestAnimationFrame(heartbeat);
+    rawRAF(heartbeat);
+    const now = performance.now();
+    if (now - lastGameRafAt > 150) {
+      if (!glHooked) hookExistingCanvases();
+      if (glHooked) { if (glDirty) { glDirty = false; runProcess(); } }
+      else runProcess();
+    } else if (!glHooked) {
+      hookExistingCanvases();
+    }
   })();
-  W.addEventListener('resize', () => { if (game && overlay) placeOverlay(); });
-  document.addEventListener('fullscreenchange', () => { if (overlay) ensureOverlay(); });
+  W.addEventListener('resize', () => { lastRect = ''; if (game && overlay) placeOverlay(); });
+  document.addEventListener('fullscreenchange', () => { lastRect = ''; if (overlay) ensureOverlay(); });
 })();
