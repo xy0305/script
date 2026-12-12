@@ -235,13 +235,37 @@
     return total > 0 && blue / total > 0.25;
   }
 
-  function clawOf(data, w, h, m, pivot) {
+  // 地面分隔横条: 位于 m.y1 下方, 颜色很深, 横向贯穿
+  function isDivider(r, g, b) {
+    return r < 70 && g < 55 && b < 50;
+  }
+
+  function clawOf(data, w, h, m, pivot, prevPivot, nextPivot) {
     const bw = m.x1 - m.x0 + 1;
     const bh = m.y1 - m.y0 + 1;
-    const yA = Math.min(h - 1, Math.floor(m.y1 + bh * 0.08));
+    // 动态跳过 m.y1 下方的横条: 找到横条后一直跳到横条结束
+    let yA = Math.min(h - 1, m.y1 + 1);
+    const limit = Math.min(h - 1, Math.floor(m.y1 + bh * 0.30));
+    const dxa = Math.max(0, m.x0), dxb = Math.min(w - 1, m.x1);
+    let seenDivider = false;
+    for (let y = yA; y <= limit; y++) {
+      let d = 0, tot = 0;
+      for (let x = dxa; x <= dxb; x++) {
+        const i = (y * w + x) * 4;
+        tot++;
+        if (isDivider(data[i], data[i + 1], data[i + 2])) d++;
+      }
+      if (tot && d / tot > 0.5) { seenDivider = true; yA = y + 1; }
+      else if (seenDivider) { yA = y; break; }
+      else if (y - (m.y1 + 1) >= 2) { break; }
+    }
+    if (!seenDivider) yA = Math.min(h - 1, Math.floor(m.y1 + bh * 0.12));
     const yB = Math.min(h - 1, Math.floor(m.y1 + bh * 0.62));
-    const xA = Math.max(0, Math.floor(pivot.x - bw * 0.95));
-    const xB = Math.min(w - 1, Math.floor(pivot.x + bw * 0.95));
+    let xA = Math.max(0, Math.floor(pivot.x - bw * 0.70));
+    let xB = Math.min(w - 1, Math.floor(pivot.x + bw * 0.70));
+    // 不越过与相邻矿工的中点, 避免把邻居的钩子算进来
+    if (prevPivot) xA = Math.max(xA, Math.floor((prevPivot.x + pivot.x) / 2) + 2);
+    if (nextPivot) xB = Math.min(xB, Math.floor((pivot.x + nextPivot.x) / 2) - 2);
     let sx = 0, sy = 0, n = 0;
     for (let y = yA; y <= yB; y++) {
       let row = 0;
@@ -258,6 +282,7 @@
     if (n < 3) return null;
     return { x: sx / n, y: sy / n, n };
   }
+
 
   let lastRect = '';
   function placeOverlay() {
@@ -356,8 +381,10 @@
     const sy = overlay.height / offH;
     const rays = [];
     const seen = new Set();
-    for (const e of cache.list) {
-      const claw = clawOf(data, offW, readH, e.m, e.pivot);
+    const L = cache.list;
+    for (let ci = 0; ci < L.length; ci++) {
+      const e = L[ci];
+      const claw = clawOf(data, offW, readH, e.m, e.pivot, ci > 0 ? L[ci - 1].pivot : null, ci < L.length - 1 ? L[ci + 1].pivot : null);
       seen.add(e.key);
       let ang = null;
       if (claw) {
