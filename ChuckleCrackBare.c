@@ -57,10 +57,15 @@ static void logline(const char *fmt, ...) {
     write(g_fd, buf, (size_t)n);
 }
 
+extern long time(long *);
+
 static long long now_ms(void) {
-    /* 不引 Foundation：用 clock_gettime 太啰嗦，这里用固定未来时间戳足够 */
-    return 1790000000000LL; /* 2026-09 之后 + 约 10 年，写成常量避免时间函数依赖 */
+    long t = time(0);
+    if (t <= 0) t = 1767225600L;      /* 2026-01-01 兜底 */
+    return (long long)t * 1000LL;
 }
+
+#define TEN_YEARS_MS (10LL * 365LL * 24LL * 3600LL * 1000LL)
 
 static BOOL ret_no(id self, SEL _cmd) { (void)self; (void)_cmd; return 0; }
 static BOOL ret_yes(id self, SEL _cmd) { (void)self; (void)_cmd; return 1; }
@@ -89,7 +94,7 @@ static void fix_bean(id bean) {
                 if (!d) continue;
                 Class dc = object_getClass(d);
                 if (dc && class_respondsToSelector(dc, SELNAME("setExpireTime:")))
-                    ((void (*)(id, SEL, long long))objc_msgSend)(d, SELNAME("setExpireTime:"), now_ms());
+                    ((void (*)(id, SEL, long long))objc_msgSend)(d, SELNAME("setExpireTime:"), now_ms() + TEN_YEARS_MS);
                 if (dc && class_respondsToSelector(dc, SELNAME("setIsExpire:")))
                     ((void (*)(id, SEL, BOOL))objc_msgSend)(d, SELNAME("setIsExpire:"), 0);
             }
