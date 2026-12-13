@@ -110,7 +110,27 @@ static void fix_bean(id bean) {
     }
 }
 
-static IMP o_set, o_handle, o_resp, o_refresh, o_status, o_val, o_suite;
+static IMP o_set, o_handle, o_resp, o_refresh, o_status, o_val, o_suite, o_groupURL;
+
+static id h_groupURL(id self, SEL _cmd, id ident) {
+    char home[400];
+    char *h = getenv("HOME");
+    id fallback = ((id (*)(id, SEL, id))o_groupURL)(self, _cmd, ident);
+    if (fallback) return fallback;
+    if (!h) return 0;
+    unsigned i = 0;
+    for (; h[i] && i < sizeof(home) - 12; i++) home[i] = h[i];
+    const char *tail = "/Library";
+    for (unsigned j = 0; tail[j]; j++) home[i++] = tail[j];
+    home[i] = 0;
+    Class urlCls = (Class)objc_getClass("NSURL");
+    if (!urlCls) return 0;
+    id path = ((id (*)(id, SEL, const char *))objc_msgSend)((id)objc_getClass("NSString"),
+                SELNAME("stringWithUTF8String:"), home);
+    if (!path) return 0;
+    logline("group container nil -> fallback Library path");
+    return ((id (*)(id, SEL, id))objc_msgSend)((id)urlCls, SELNAME("fileURLWithPath:"), path);
+}
 
 /* App Group 没权限时 initWithSuiteName: 会返回 nil，App 里若直接拿它读偏好就可能崩；
    这里兜底成 standardUserDefaults */
@@ -206,11 +226,6 @@ static void *worker(void *arg) {
         if (bean && mgr) {
             logline("classes found, installing");
             nlog("classes found");
-            Class ud = (Class)objc_getClass("NSUserDefaults");
-            if (ud) {
-                void *ms = class_getInstanceMethod(ud, SELNAME("initWithSuiteName:"));
-                if (ms) { o_suite = method_setImplementation(ms, (IMP)(void (*)(void))h_suite); logline("hooked initWithSuiteName:"); }
-            }
             hook(mgr, "setSubscriptionsBean:", (IMP)(void (*)(void))h_set, &o_set);
             hook(mgr, "handleAppPurchaseSubscriptionsBean:silent:", (IMP)(void (*)(void))h_handle, &o_handle);
             hook(mgr, "handleSubscriptionResponseSilent:response:", (IMP)(void (*)(void))h_resp, &o_resp);
@@ -228,10 +243,31 @@ static void *worker(void *arg) {
     return 0;
 }
 
+static void install_container_guards(void) {
+    Class ud = (Class)objc_getClass("NSUserDefaults");
+    if (ud) {
+        void *m = class_getInstanceMethod(ud, SELNAME("initWithSuiteName:"));
+        if (m) {
+            o_suite = method_setImplementation(m, (IMP)(void (*)(void))h_suite);
+            logline("early hook: -[NSUserDefaults initWithSuiteName:]");
+        }
+    }
+    Class fm = (Class)objc_getClass("NSFileManager");
+    if (fm) {
+        SEL s = SELNAME("containerURLForSecurityApplicationGroupIdentifier:");
+        void *m = class_getInstanceMethod(fm, s);
+        if (m) {
+            o_groupURL = method_setImplementation(m, (IMP)(void (*)(void))h_groupURL);
+            logline("early hook: -[NSFileManager containerURLForSecurityApplicationGroupIdentifier:]");
+        }
+    }
+}
+
 __attribute__((constructor)) static void entry(void) {
     char line[64];
     snprintf(line, sizeof(line), "loaded: %s", MODE_NAME);
     logline(line);
+    install_container_guards();
     unsigned long th;
     pthread_create(&th, 0, worker, 0);
 }
