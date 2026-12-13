@@ -110,7 +110,19 @@ static void fix_bean(id bean) {
     }
 }
 
-static IMP o_set, o_handle, o_resp, o_refresh, o_status, o_val;
+static IMP o_set, o_handle, o_resp, o_refresh, o_status, o_val, o_suite;
+
+/* App Group 没权限时 initWithSuiteName: 会返回 nil，App 里若直接拿它读偏好就可能崩；
+   这里兜底成 standardUserDefaults */
+static id h_suite(id self, SEL _cmd, id name) {
+    id r = ((id (*)(id, SEL, id))o_suite)(self, _cmd, name);
+    if (!r) {
+        logline("suite defaults returned nil -> standardUserDefaults");
+        Class ud = (Class)objc_getClass("NSUserDefaults");
+        if (ud) r = ((id (*)(id, SEL))objc_msgSend)((id)ud, SELNAME("standardUserDefaults"));
+    }
+    return r;
+}
 
 static void h_set(id self, SEL _cmd, id bean) {
     g_hSet++;
@@ -194,6 +206,11 @@ static void *worker(void *arg) {
         if (bean && mgr) {
             logline("classes found, installing");
             nlog("classes found");
+            Class ud = (Class)objc_getClass("NSUserDefaults");
+            if (ud) {
+                void *ms = class_getInstanceMethod(ud, SELNAME("initWithSuiteName:"));
+                if (ms) { o_suite = method_setImplementation(ms, (IMP)(void (*)(void))h_suite); logline("hooked initWithSuiteName:"); }
+            }
             hook(mgr, "setSubscriptionsBean:", (IMP)(void (*)(void))h_set, &o_set);
             hook(mgr, "handleAppPurchaseSubscriptionsBean:silent:", (IMP)(void (*)(void))h_handle, &o_handle);
             hook(mgr, "handleSubscriptionResponseSilent:response:", (IMP)(void (*)(void))h_resp, &o_resp);
