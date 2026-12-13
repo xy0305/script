@@ -49,8 +49,10 @@ extern unsigned int method_getNumberOfArguments(void *);
 
 #define SELNAME(x) sel_registerName(x)
 
-#define VER "v2-diag"
+#define VER "v3-status"
 static int g_fd = -1;
+static id g_goodStatus = 0;
+static id g_statusCls = 0;
 static void logline(const char *fmt, ...) {
     if (g_fd < 0) g_fd = open("/tmp/chuckle_crack.log", 0x601 /*O_WRONLY|O_CREAT|O_APPEND*/, 0644);
     if (g_fd < 0) return;
@@ -107,6 +109,33 @@ static void fix_bean(id bean) {
         ((void (*)(id, SEL, long long))objc_msgSend)(bean, SELNAME("setServerTime:"), now_ms());
 
     if (class_respondsToSelector(c, SELNAME("devices"))) {
+        /* 空设备列表时补一个假设备，UI 的“本机已激活”靠它 */
+        id cur = ((id (*)(id, SEL))objc_msgSend)(bean, SELNAME("devices"));
+        int curN = cur ? ((int (*)(id, SEL))objc_msgSend)(cur, SELNAME("count")) : 0;
+        if (curN == 0) {
+            Class dc = (Class)objc_getClass("ChuckleAppPurchaseDevice");
+            if (!dc) dc = (Class)objc_getClass("ChuckleAppDeviceBean");
+            if (dc) {
+                id dev = ((id (*)(id, SEL))objc_msgSend)((id)dc, SELNAME("alloc"));
+                dev = ((id (*)(id, SEL))objc_msgSend)(dev, SELNAME("init"));
+                if (dev) {
+                    Class dcm = object_getClass(dev);
+                    if (class_respondsToSelector(dcm, SELNAME("setExpireTime:")))
+                        ((void (*)(id, SEL, long long))objc_msgSend)(dev, SELNAME("setExpireTime:"), now_ms() + TEN_YEARS_MS);
+                    if (class_respondsToSelector(dcm, SELNAME("setIsExpire:")))
+                        ((void (*)(id, SEL, BOOL))objc_msgSend)(dev, SELNAME("setIsExpire:"), 0);
+                    if (class_respondsToSelector(dcm, SELNAME("setDeviceId:")))
+                        ((void (*)(id, SEL, id))objc_msgSend)(dev, SELNAME("setDeviceId:"), (id)0);
+                    Class arrCls = (Class)objc_getClass("NSArray");
+                    if (arrCls && class_respondsToSelector(arrCls, SELNAME("arrayWithObject:"))) {
+                        id arr = ((id (*)(id, SEL, id))objc_msgSend)((id)arrCls, SELNAME("arrayWithObject:"), dev);
+                        if (arr && class_respondsToSelector(c, SELNAME("setDevices:")))
+                            ((void (*)(id, SEL, id))objc_msgSend)(bean, SELNAME("setDevices:"), arr);
+                        logline("[chuckle] fake device injected");
+                    }
+                }
+            }
+        }
         id devs = ((id (*)(id, SEL))objc_msgSend)(bean, SELNAME("devices"));
         if (devs) {
             int n = ((int (*)(id, SEL))objc_msgSend)(devs, SELNAME("count"));
@@ -145,6 +174,10 @@ static void h_refresh(id self, SEL _cmd) {
 }
 static void h_status(id self, SEL _cmd, id st) {
     logline("[chuckle] purchaseStatus <- %s", st ? class_getName(object_getClass(st)) : "nil");
+    if (g_goodStatus && st != g_goodStatus) {
+        logline("[chuckle] purchaseStatus => forced to %s", class_getName(object_getClass(g_goodStatus)));
+        st = g_goodStatus;
+    }
     ((void (*)(id, SEL, id))o_status)(self, _cmd, st);
 }
 static void h_val(id self, SEL _cmd, BOOL silent, id tid, BOOL test, id cb) {
@@ -226,6 +259,33 @@ static void force_bools(Class c) {
     free(ms);
 }
 
+/* 扫描类的零参类方法，找"成功/已激活"那种枚举项，缓存起来 */
+static void pick_good_entries(Class cls) {
+    Class meta = object_getClass((id)cls);
+    unsigned int mc = 0;
+    void **ms = class_copyMethodList(meta, &mc);
+    for (unsigned i = 0; i < mc; i++) {
+        SEL sel = method_getName(ms[i]);
+        const char *sn = sel_getName(sel);
+        if (!sn || strchr_(sn, ':')) continue;
+        if (strstr_(sn, "alloc") || strstr_(sn, "new") || strstr_(sn, "copy") ||
+            strstr_(sn, "init") || strstr_(sn, "class") || strstr_(sn, "description") ||
+            strstr_(sn, "debug")) continue;
+        const char *t = method_getTypeEncoding(ms[i]);
+        if (!t || *t != '@') continue;
+        id obj = ((id (*)(id, SEL))objc_msgSend)((id)cls, sel);
+        if (!obj) continue;
+        logline("  entry +[%s %s] -> %s", class_getName(cls), sn, class_getName(object_getClass(obj)));
+        if (!g_goodStatus &&
+            (strstr_(sn, "success") || strstr_(sn, "active") || strstr_(sn, "activat") ||
+             strstr_(sn, "purchased") || strstr_(sn, "valid") || strstr_(sn, "premium"))) {
+            g_goodStatus = obj;
+            logline("  ** picked good status: %s", sn);
+        }
+    }
+    free(ms);
+}
+
 static void scan_all(void) {
     int count = objc_getClassList(0, 0);
     if (count <= 0) return;
@@ -252,6 +312,8 @@ static void install(Class bean, Class mgr) {
     hook_instance(mgr, "validateAPPurchaseSilent:transactionId:isTest:completionHandler:", (IMP)(void (*)(void))h_val, &o_val);
 
     scan_all();
+    Class stCls = (Class)objc_getClass("ChuckleAppPurchaseStatus");
+    if (stCls) { g_statusCls = (id)stCls; pick_good_entries(stCls); }
     force_bools(bean);
     force_bools(mgr);
 
