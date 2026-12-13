@@ -29,6 +29,17 @@ jobs:
           llvm-objdump --macho --private-headers dist/ChuckleCrack.dylib | head -80 || true
           llvm-objdump --macho --dylibs-used dist/ChuckleCrack.dylib || true
 
+      - name: ad-hoc sign (rcodesign)
+        run: |
+          set -eux
+          curl -sSL -o rc.tgz https://github.com/indygreg/apple-platform-rs/releases/download/apple-codesign%2F0.29.0/apple-codesign-0.29.0-x86_64-unknown-linux-musl.tar.gz
+          tar xzf rc.tgz
+          RC=$(find . -name rcodesign -type f | head -1)
+          chmod +x "$RC"
+          "$RC" --version
+          "$RC" sign dist/ChuckleCrack.dylib
+          "$RC" print-signature-info dist/ChuckleCrack.dylib || true
+
       - uses: actions/upload-artifact@v4
         with:
           name: ChuckleCrack-dylib
