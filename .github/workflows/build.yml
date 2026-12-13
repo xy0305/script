@@ -42,8 +42,8 @@ jobs:
           RC=$(find . -name rcodesign -type f | head -1)
           chmod +x "$RC"
           "$RC" --version
-          "$RC" sign dist/ChuckleCrack.dylib
-          "$RC" print-signature-info dist/ChuckleCrack.dylib || true
+          for f in dist/*.dylib; do "$RC" sign "$f"; done
+          ls -l dist
 
       - uses: actions/upload-artifact@v4
         with:
