@@ -172,6 +172,8 @@ static void h_refresh(id self, SEL _cmd) {
     ((void (*)(id, SEL))o_refresh)(self, _cmd);
     fix_bean(((id (*)(id, SEL))objc_msgSend)(self, SELNAME("subscriptionsBean")));
 }
+static id h_return_good(id self, SEL _cmd) { (void)self; (void)_cmd; return g_goodStatus; }
+
 static void h_status(id self, SEL _cmd, id st) {
     logline("[chuckle] purchaseStatus <- %s", st ? class_getName(object_getClass(st)) : "nil");
     if (g_goodStatus && st != g_goodStatus) {
@@ -316,6 +318,18 @@ static void install(Class bean, Class mgr) {
     if (stCls) { g_statusCls = (id)stCls; pick_good_entries(stCls); }
     force_bools(bean);
     force_bools(mgr);
+
+    if (g_goodStatus) {
+        SEL gs[2] = {SELNAME("purchaseStatus"), SELNAME("commonPurchaseStatus")};
+        for (int k = 0; k < 2; k++) {
+            void *m2 = class_getInstanceMethod(mgr, gs[k]);
+            if (!m2) continue;
+            const char *t2 = method_getTypeEncoding(m2);
+            if (!t2 || *t2 != '@') { logline("  getter %s not object", sel_getName(gs[k])); continue; }
+            method_setImplementation(m2, (IMP)(void (*)(void))h_return_good);
+            logline("  force getter %s -> %s", sel_getName(gs[k]), class_getName(object_getClass(g_goodStatus)));
+        }
+    }
 
     hook_bool(bean, "isExpire", 0);
     hook_bool(bean, "isExpireByLocaleTime", 0);
