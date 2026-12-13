@@ -40,9 +40,15 @@ extern int objc_getClassList(Class *, int);
 extern void **class_copyMethodList(Class, unsigned int *);
 extern BOOL class_respondsToSelector(Class, SEL);
 extern id objc_msgSend(id, SEL, ...);
+extern const char *sel_getName(SEL);
+extern SEL method_getName(void *);
+extern void **class_copyPropertyList(Class, unsigned int *);
+extern const char *property_getName(void *);
+extern unsigned int method_getNumberOfArguments(void *);
 
 #define SELNAME(x) sel_registerName(x)
 
+#define VER "v2-diag"
 static int g_fd = -1;
 static void logline(const char *fmt, ...) {
     if (g_fd < 0) g_fd = open("/tmp/chuckle_crack.log", 0x601 /*O_WRONLY|O_CREAT|O_APPEND*/, 0644);
@@ -66,6 +72,20 @@ static long long now_ms(void) {
 }
 
 #define TEN_YEARS_MS (10LL * 365LL * 24LL * 3600LL * 1000LL)
+
+static int strstr_(const char *h, const char *n) {
+    if (!*n) return 1;
+    for (; *h; h++) {
+        const char *a = h, *b = n;
+        while (*a && *b && *a == *b) { a++; b++; }
+        if (!*b) return 1;
+    }
+    return 0;
+}
+static int strchr_(const char *s, int c) {
+    for (; *s; s++) if (*s == c) return 1;
+    return 0;
+}
 
 static BOOL ret_no(id self, SEL _cmd) { (void)self; (void)_cmd; return 0; }
 static BOOL ret_yes(id self, SEL _cmd) { (void)self; (void)_cmd; return 1; }
@@ -153,13 +173,86 @@ static void hook_bool(Class c, const char *selname, BOOL value) {
     logline("[chuckle] force %s = %d", selname, (int)value);
 }
 
+static int has_kw(const char *n) {
+    static const char *kw[] = {"Purchase","Subscri","Premium","Entitle","Billing","Vip","Paywall","Store"};
+    for (unsigned i = 0; i < sizeof(kw)/sizeof(kw[0]); i++)
+        if (strstr_(n, kw[i])) return 1;
+    return 0;
+}
+
+static void dump_class(Class c) {
+    const char *n = class_getName(c);
+    if (!n) return;
+    logline("== %s", n);
+    unsigned int mc = 0;
+    void **ms = class_copyMethodList(c, &mc);
+    for (unsigned i = 0; i < mc; i++) {
+        SEL s = method_getName(ms[i]);
+        logline("  -%-46s %s", sel_getName(s), method_getTypeEncoding(ms[i]));
+    }
+    free(ms);
+    Class meta = object_getClass((id)c);
+    ms = class_copyMethodList(meta, &mc);
+    for (unsigned i = 0; i < mc; i++) {
+        SEL s = method_getName(ms[i]);
+        logline("  +%-46s %s", sel_getName(s), method_getTypeEncoding(ms[i]));
+    }
+    free(ms);
+    unsigned int pc = 0;
+    void **props = class_copyPropertyList(c, &pc);
+    for (unsigned i = 0; i < pc; i++) logline("  @property %s", property_getName(props[i]));
+    free(props);
+}
+
+/* 所有零参布尔读：Expire/Sandbox/Trial/Hidden 类给 NO，其它给 YES */
+static void force_bools(Class c) {
+    unsigned int mc = 0;
+    void **ms = class_copyMethodList(c, &mc);
+    for (unsigned i = 0; i < mc; i++) {
+        SEL s = method_getName(ms[i]);
+        const char *sn = sel_getName(s);
+        if (!sn || strchr_(sn, ':')) continue;
+        if (strncmp(sn, "is", 2) != 0 && strncmp(sn, "has", 3) != 0) continue;
+        const char *t = method_getTypeEncoding(ms[i]);
+        if (!t) continue;
+        while (*t && (*t == 'r' || *t == 'n' || *t == 'N' || *t == 'o' || *t == 'O' || *t == 'V')) t++;
+        if (!(*t == 'B' || *t == 'c' || *t == 'C')) continue;
+        int neg = strstr_(sn, "Expire") || strstr_(sn, "Sandbox") || strstr_(sn, "Trial") ||
+                  strstr_(sn, "Hidden") || strstr_(sn, "Empty") || strstr_(sn, "Invalid");
+        method_setImplementation(ms[i], (IMP)(void (*)(void))(neg ? ret_no : ret_yes));
+        logline("  ~~ force %s.%s = %d", class_getName(c), sn, neg ? 0 : 1);
+    }
+    free(ms);
+}
+
+static void scan_all(void) {
+    int count = objc_getClassList(0, 0);
+    if (count <= 0) return;
+    Class *all = (Class *)malloc(sizeof(Class) * (unsigned long)count);
+    if (!all) return;
+    count = objc_getClassList(all, count);
+    for (int i = 0; i < count; i++) {
+        const char *n = class_getName(all[i]);
+        if (!n) continue;
+        if (!has_kw(n)) continue;
+        if (strncmp(n, "ChuckleApp", 10) != 0 && strncmp(n, "Chuckle", 7) != 0) continue;
+        dump_class(all[i]);
+    }
+    free(all);
+}
+
 static void install(Class bean, Class mgr) {
+    logline("[chuckle] %s installing on %s / %s", VER, class_getName(bean), class_getName(mgr));
     hook_instance(mgr, "setSubscriptionsBean:", (IMP)(void (*)(void))h_setBean, &o_setBean);
     hook_instance(mgr, "handleAppPurchaseSubscriptionsBean:silent:", (IMP)(void (*)(void))h_handle, &o_handle);
     hook_instance(mgr, "handleSubscriptionResponseSilent:response:", (IMP)(void (*)(void))h_resp, &o_resp);
     hook_instance(mgr, "refreshPurchaseStatus", (IMP)(void (*)(void))h_refresh, &o_refresh);
     hook_instance(mgr, "setPurchaseStatus:", (IMP)(void (*)(void))h_status, &o_status);
     hook_instance(mgr, "validateAPPurchaseSilent:transactionId:isTest:completionHandler:", (IMP)(void (*)(void))h_val, &o_val);
+
+    scan_all();
+    force_bools(bean);
+    force_bools(mgr);
 
     hook_bool(bean, "isExpire", 0);
     hook_bool(bean, "isExpireByLocaleTime", 0);
