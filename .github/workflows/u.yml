@@ -1,7 +1,0 @@
-name: u
-on: [push, workflow_dispatch]
-jobs:
-  t:
-    runs-on: ubuntu-latest
-    steps:
-      - run: echo ok && uname -a && which clang && clang --version | head -2

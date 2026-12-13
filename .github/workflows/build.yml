@@ -4,43 +4,30 @@ on: [push, workflow_dispatch]
 
 jobs:
   build:
-    runs-on: macos-14
-    timeout-minutes: 25
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
     steps:
       - uses: actions/checkout@v4
 
-      - name: toolchain
+      - name: install toolchain
         run: |
-          xcodebuild -version
-          xcrun --sdk iphoneos --show-sdk-path
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq clang lld llvm file
+          clang --version
+          ls -l /usr/bin/ld64.lld || true
 
-      - name: build arm64 dylib
+      - name: cross build arm64 ios dylib
         run: |
           set -eux
           mkdir -p dist
-          SDK=$(xcrun --sdk iphoneos --show-sdk-path)
-          xcrun --sdk iphoneos clang -arch arm64 -dynamiclib \
-            -fobjc-arc -O2 -g0 -miphoneos-version-min=16.0 \
-            -isysroot "$SDK" \
-            -framework Foundation -framework UIKit \
-            -install_name @executable_path/ChuckleCrack.dylib \
-            -o dist/ChuckleCrack.dylib ChuckleCrack.m
+          clang -target arm64-apple-ios16.0 -dynamiclib -nostdlib -fuse-ld=lld \
+            -Wl,-undefined,dynamic_lookup \
+            -Wl,-platform_version,ios,16.0,16.0 \
+            -Wl,-install_name,@executable_path/ChuckleCrack.dylib \
+            -O2 -g0 -o dist/ChuckleCrack.dylib ChuckleCrackBare.c
           file dist/ChuckleCrack.dylib
-          otool -hv dist/ChuckleCrack.dylib
-          otool -L dist/ChuckleCrack.dylib
-          nm -u dist/ChuckleCrack.dylib | head -40
-
-      - name: arm64e (best effort)
-        continue-on-error: true
-        run: |
-          set -eux
-          SDK=$(xcrun --sdk iphoneos --show-sdk-path)
-          xcrun --sdk iphoneos clang -arch arm64e -dynamiclib \
-            -fobjc-arc -O2 -g0 -miphoneos-version-min=16.0 \
-            -isysroot "$SDK" -framework Foundation -framework UIKit \
-            -install_name @executable_path/ChuckleCrack.dylib \
-            -o dist/ChuckleCrack.arm64e.dylib ChuckleCrack.m
-          lipo -create dist/ChuckleCrack.dylib dist/ChuckleCrack.arm64e.dylib -output dist/ChuckleCrack.fat.dylib
+          llvm-objdump --macho --private-headers dist/ChuckleCrack.dylib | head -80 || true
+          llvm-objdump --macho --dylibs-used dist/ChuckleCrack.dylib || true
 
       - uses: actions/upload-artifact@v4
         with:
