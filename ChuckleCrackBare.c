@@ -46,6 +46,7 @@ extern int objc_getClassList(Class *, int);
 extern void **class_copyMethodList(Class, unsigned int *);
 extern BOOL class_respondsToSelector(Class, SEL);
 extern id objc_msgSend(id, SEL, ...);
+extern void NSLog(id, ...);
 extern const char *sel_getName(SEL);
 extern SEL method_getName(void *);
 extern void **class_copyPropertyList(Class, unsigned int *);
@@ -54,10 +55,13 @@ extern unsigned int method_getNumberOfArguments(void *);
 
 #define SELNAME(x) sel_registerName(x)
 
-#define VER "v3.3-alert"
+#define VER "v4-safe"
 static int g_fd = -1;
 static id g_goodStatus = 0;
 static int g_hookCount = 0;
+static int g_beanHits = 0;
+static int g_statusHits = 0;
+static int g_setterHits = 0;
 static void alert_work(void *ctx);
 static id g_statusCls = 0;
 static char g_path[512];
@@ -70,6 +74,14 @@ static void resolve_path(void) {
     const char *tail = "/Documents/chuckle_crack.log";
     for (unsigned j = 0; tail[j] && i < sizeof(g_path) - 1; j++) g_path[i++] = tail[j];
     g_path[i] = 0;
+}
+
+static id nsstr0(const char *utf8);
+
+static void nlog(const char *text) {
+    id f = nsstr0("[CHUCKLE] %s");
+    id v = nsstr0(text);
+    if (f && v) NSLog(f, v);
 }
 
 static void logline(const char *fmt, ...) {
@@ -132,33 +144,6 @@ static void fix_bean(id bean) {
         ((void (*)(id, SEL, long long))objc_msgSend)(bean, SELNAME("setServerTime:"), now_ms());
 
     if (class_respondsToSelector(c, SELNAME("devices"))) {
-        /* 空设备列表时补一个假设备，UI 的“本机已激活”靠它 */
-        id cur = ((id (*)(id, SEL))objc_msgSend)(bean, SELNAME("devices"));
-        int curN = cur ? ((int (*)(id, SEL))objc_msgSend)(cur, SELNAME("count")) : 0;
-        if (curN == 0) {
-            Class dc = (Class)objc_getClass("ChuckleAppPurchaseDevice");
-            if (!dc) dc = (Class)objc_getClass("ChuckleAppDeviceBean");
-            if (dc) {
-                id dev = ((id (*)(id, SEL))objc_msgSend)((id)dc, SELNAME("alloc"));
-                dev = ((id (*)(id, SEL))objc_msgSend)(dev, SELNAME("init"));
-                if (dev) {
-                    Class dcm = object_getClass(dev);
-                    if (class_respondsToSelector(dcm, SELNAME("setExpireTime:")))
-                        ((void (*)(id, SEL, long long))objc_msgSend)(dev, SELNAME("setExpireTime:"), now_ms() + TEN_YEARS_MS);
-                    if (class_respondsToSelector(dcm, SELNAME("setIsExpire:")))
-                        ((void (*)(id, SEL, BOOL))objc_msgSend)(dev, SELNAME("setIsExpire:"), 0);
-                    if (class_respondsToSelector(dcm, SELNAME("setDeviceId:")))
-                        ((void (*)(id, SEL, id))objc_msgSend)(dev, SELNAME("setDeviceId:"), (id)0);
-                    Class arrCls = (Class)objc_getClass("NSArray");
-                    if (arrCls && class_respondsToSelector(arrCls, SELNAME("arrayWithObject:"))) {
-                        id arr = ((id (*)(id, SEL, id))objc_msgSend)((id)arrCls, SELNAME("arrayWithObject:"), dev);
-                        if (arr && class_respondsToSelector(c, SELNAME("setDevices:")))
-                            ((void (*)(id, SEL, id))objc_msgSend)(bean, SELNAME("setDevices:"), arr);
-                        logline("[chuckle] fake device injected");
-                    }
-                }
-            }
-        }
         id devs = ((id (*)(id, SEL))objc_msgSend)(bean, SELNAME("devices"));
         if (devs) {
             int n = ((int (*)(id, SEL))objc_msgSend)(devs, SELNAME("count"));
@@ -180,10 +165,12 @@ static void fix_bean(id bean) {
 static IMP o_setBean, o_handle, o_resp, o_refresh, o_status, o_val;
 
 static void h_setBean(id self, SEL _cmd, id bean) {
+    g_setterHits++;
     fix_bean(bean);
     ((void (*)(id, SEL, id))o_setBean)(self, _cmd, bean);
 }
 static void h_handle(id self, SEL _cmd, id bean, BOOL silent) {
+    g_beanHits++;
     fix_bean(bean);
     ((void (*)(id, SEL, id, BOOL))o_handle)(self, _cmd, bean, silent);
 }
@@ -199,10 +186,7 @@ static id h_return_good(id self, SEL _cmd) { (void)self; (void)_cmd; return g_go
 
 static void h_status(id self, SEL _cmd, id st) {
     logline("[chuckle] purchaseStatus <- %s", st ? class_getName(object_getClass(st)) : "nil");
-    if (g_goodStatus && st != g_goodStatus) {
-        logline("[chuckle] purchaseStatus => forced to %s", class_getName(object_getClass(g_goodStatus)));
-        st = g_goodStatus;
-    }
+    g_statusHits++;
     ((void (*)(id, SEL, id))o_status)(self, _cmd, st);
 }
 static void h_val(id self, SEL _cmd, BOOL silent, id tid, BOOL test, id cb) {
@@ -369,32 +353,26 @@ static void install(Class bean, Class mgr) {
 
     dump_defaults();
     scan_all();
-    Class stCls = (Class)objc_getClass("ChuckleAppPurchaseStatus");
-    if (stCls) { g_statusCls = (id)stCls; pick_good_entries(stCls); }
-    force_bools(bean);
-    force_bools(mgr);
-
-    if (g_goodStatus) {
-        SEL gs[2] = {SELNAME("purchaseStatus"), SELNAME("commonPurchaseStatus")};
-        for (int k = 0; k < 2; k++) {
-            void *m2 = class_getInstanceMethod(mgr, gs[k]);
-            if (!m2) continue;
-            const char *t2 = method_getTypeEncoding(m2);
-            if (!t2 || *t2 != '@') { logline("  getter %s not object", sel_getName(gs[k])); continue; }
-            method_setImplementation(m2, (IMP)(void (*)(void))h_return_good);
-            logline("  force getter %s -> %s", sel_getName(gs[k]), class_getName(object_getClass(g_goodStatus)));
-        }
-    }
 
     hook_bool(bean, "isExpire", 0);
     hook_bool(bean, "isExpireByLocaleTime", 0);
     hook_bool(bean, "isAdvanceUser", 1);
     hook_bool(bean, "isSandboxEnvironment", 0);
     logline("[chuckle] ===== installed =====");
+    nlog("installed");
     dispatch_after_f(dispatch_time(0ULL, 8000000000LL), dispatch_get_main_queue(), 0, alert_work);
 }
 
+static id nsstr0(const char *utf8) {
+    Class s = (Class)objc_getClass("NSString");
+    if (!s) return 0;
+    return ((id (*)(id, SEL, const char *))objc_msgSend)((id)s, SELNAME("stringWithUTF8String:"), utf8);
+}
+
 static id nsstr(const char *utf8) {
+    return nsstr0(utf8);
+}
+static id nsstr_unused(const char *utf8) {
     Class s = (Class)objc_getClass("NSString");
     if (!s) return 0;
     return ((id (*)(id, SEL, const char *))objc_msgSend)((id)s, SELNAME("stringWithUTF8String:"), utf8);
@@ -424,8 +402,15 @@ static void alert_work(void *ctx) {
     for (unsigned i = 0; c2[i] && p < sizeof(msg) - 1; i++) msg[p++] = c2[i];
     const char *st = g_goodStatus ? "good" : "none";
     for (unsigned i = 0; st[i] && p < sizeof(msg) - 1; i++) msg[p++] = st[i];
-    const char *c3 = "\nlog: Documents/chuckle_crack.log";
+    const char *c3 = "\nbean/set/status: ";
     for (unsigned i = 0; c3[i] && p < sizeof(msg) - 1; i++) msg[p++] = c3[i];
+    msg[p++] = (char)('0' + g_beanHits % 10);
+    msg[p++] = '/';
+    msg[p++] = (char)('0' + g_setterHits % 10);
+    msg[p++] = '/';
+    msg[p++] = (char)('0' + g_statusHits % 10);
+    const char *c4 = "\nlog: Documents/chuckle_crack.log";
+    for (unsigned i = 0; c4[i] && p < sizeof(msg) - 1; i++) msg[p++] = c4[i];
     msg[p] = 0;
 
     id alert = ((id (*)(id, SEL, id, id, long))objc_msgSend)((id)acCls,
@@ -450,6 +435,7 @@ static void *poll_thread(void *arg) {
 }
 
 __attribute__((constructor)) static void entry(void) {
+    nlog("v4-safe loaded");
     /* iCloud / 容器兜底：entitlements 不全时防止 SDK 抛异常 */
     Class ubiq = (Class)objc_getClass("NSUbiquitousKeyValueStore");
     if (ubiq) class_replaceMethod(object_getClass((id)ubiq), SELNAME("defaultStore"), (IMP)(void (*)(void))ret_nil, "@@:");
