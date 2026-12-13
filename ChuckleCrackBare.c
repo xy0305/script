@@ -22,6 +22,7 @@ extern int strncmp(const char *, const char *, unsigned long);
 extern void free(void *);
 extern int vsnprintf(char *, size_t, const char *, va_list);
 extern int open(const char *, int, ...);
+extern char *getenv(const char *);
 extern ssize_t write(int, const void *, size_t);
 extern int close(int);
 extern int pthread_create(unsigned long *, const void *, void *(*)(void *), void *);
@@ -53,8 +54,24 @@ extern unsigned int method_getNumberOfArguments(void *);
 static int g_fd = -1;
 static id g_goodStatus = 0;
 static id g_statusCls = 0;
+static char g_path[512];
+
+static void resolve_path(void) {
+    char *home = getenv("HOME");
+    if (!home) return;
+    unsigned i = 0;
+    for (; home[i] && i < 300; i++) g_path[i] = home[i];
+    const char *tail = "/Documents/chuckle_crack.log";
+    for (unsigned j = 0; tail[j] && i < sizeof(g_path) - 1; j++) g_path[i++] = tail[j];
+    g_path[i] = 0;
+}
+
 static void logline(const char *fmt, ...) {
-    if (g_fd < 0) g_fd = open("/tmp/chuckle_crack.log", 0x601 /*O_WRONLY|O_CREAT|O_APPEND*/, 0644);
+    if (g_fd < 0) {
+        if (!g_path[0]) resolve_path();
+        g_fd = g_path[0] ? open(g_path, 0x601, 0644) : -1;
+        if (g_fd < 0) g_fd = open("/tmp/chuckle_crack.log", 0x601, 0644);
+    }
     if (g_fd < 0) return;
     char buf[512];
     va_list ap; va_start(ap, fmt);
@@ -288,6 +305,31 @@ static void pick_good_entries(Class cls) {
     free(ms);
 }
 
+static void dump_defaults(void) {
+    Class udc = (Class)objc_getClass("NSUserDefaults");
+    if (!udc) return;
+    id ud = ((id (*)(id, SEL))objc_msgSend)((id)udc, SELNAME("standardUserDefaults"));
+    if (!ud) return;
+    id dict = ((id (*)(id, SEL))objc_msgSend)(ud, SELNAME("dictionaryRepresentation"));
+    if (!dict) return;
+    id keys = ((id (*)(id, SEL))objc_msgSend)(dict, SELNAME("allKeys"));
+    int n = keys ? ((int (*)(id, SEL))objc_msgSend)(keys, SELNAME("count")) : 0;
+    logline("[chuckle] defaults keys=%d", n);
+    for (int i = 0; i < n && i < 400; i++) {
+        id k = ((id (*)(id, SEL, int))objc_msgSend)(keys, SELNAME("objectAtIndex:"), i);
+        if (!k) continue;
+        const char *ks = ((const char *(*)(id, SEL))objc_msgSend)(k, SELNAME("UTF8String"));
+        if (!ks) continue;
+        if (!(strstr_(ks, "purchase") || strstr_(ks, "premium") || strstr_(ks, "subscri") ||
+              strstr_(ks, "vip") || strstr_(ks, "activat") || strstr_(ks, "prime"))) continue;
+        id v = ((id (*)(id, SEL, id))objc_msgSend)(dict, SELNAME("objectForKey:"), k);
+        const char *vs = v ? ((const char *(*)(id, SEL))objc_msgSend)(v, SELNAME("description")) == 0 ? "" :
+                            ((const char *(*)(id, SEL))objc_msgSend)(
+                                ((id (*)(id, SEL))objc_msgSend)(v, SELNAME("description")), SELNAME("UTF8String")) : "nil";
+        logline("  [ud] %s = %s", ks, vs ? vs : "?");
+    }
+}
+
 static void scan_all(void) {
     int count = objc_getClassList(0, 0);
     if (count <= 0) return;
@@ -313,6 +355,7 @@ static void install(Class bean, Class mgr) {
     hook_instance(mgr, "setPurchaseStatus:", (IMP)(void (*)(void))h_status, &o_status);
     hook_instance(mgr, "validateAPPurchaseSilent:transactionId:isTest:completionHandler:", (IMP)(void (*)(void))h_val, &o_val);
 
+    dump_defaults();
     scan_all();
     Class stCls = (Class)objc_getClass("ChuckleAppPurchaseStatus");
     if (stCls) { g_statusCls = (id)stCls; pick_good_entries(stCls); }
