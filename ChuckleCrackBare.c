@@ -26,6 +26,10 @@ extern char *getenv(const char *);
 extern ssize_t write(int, const void *, size_t);
 extern int close(int);
 extern int pthread_create(unsigned long *, const void *, void *(*)(void *), void *);
+extern void *dispatch_get_main_queue(void);
+extern void dispatch_async_f(void *, void *, void (*)(void *));
+extern void dispatch_after_f(unsigned long long, void *, void *, void (*)(void *));
+extern unsigned long long dispatch_time(unsigned long long, long long);
 extern int usleep(unsigned int);
 
 /* ---- objc runtime ---- */
@@ -50,9 +54,11 @@ extern unsigned int method_getNumberOfArguments(void *);
 
 #define SELNAME(x) sel_registerName(x)
 
-#define VER "v3-status"
+#define VER "v3.3-alert"
 static int g_fd = -1;
 static id g_goodStatus = 0;
+static int g_hookCount = 0;
+static void alert_work(void *ctx);
 static id g_statusCls = 0;
 static char g_path[512];
 
@@ -211,6 +217,7 @@ static void hook_instance(Class c, const char *selname, IMP fn, IMP *orig) {
     const char *types = method_getTypeEncoding(m);
     IMP prev = method_setImplementation(m, fn);
     if (orig) *orig = prev;
+    g_hookCount++;
     logline("[chuckle] hook -%s ok", selname);
 }
 
@@ -384,6 +391,50 @@ static void install(Class bean, Class mgr) {
     hook_bool(bean, "isAdvanceUser", 1);
     hook_bool(bean, "isSandboxEnvironment", 0);
     logline("[chuckle] ===== installed =====");
+    dispatch_after_f(dispatch_time(0ULL, 8000000000LL), dispatch_get_main_queue(), 0, alert_work);
+}
+
+static id nsstr(const char *utf8) {
+    Class s = (Class)objc_getClass("NSString");
+    if (!s) return 0;
+    return ((id (*)(id, SEL, const char *))objc_msgSend)((id)s, SELNAME("stringWithUTF8String:"), utf8);
+}
+
+static void alert_work(void *ctx) {
+    (void)ctx;
+    Class acCls = (Class)objc_getClass("UIAlertController");
+    Class appCls = (Class)objc_getClass("UIApplication");
+    Class actCls = (Class)objc_getClass("UIAlertAction");
+    if (!acCls || !appCls || !actCls) return;
+    id app = ((id (*)(id, SEL))objc_msgSend)((id)appCls, SELNAME("sharedApplication"));
+    if (!app) return;
+    id win = ((id (*)(id, SEL))objc_msgSend)(app, SELNAME("keyWindow"));
+    id root = win ? ((id (*)(id, SEL))objc_msgSend)(win, SELNAME("rootViewController")) : 0;
+
+    char msg[600];
+    unsigned p = 0;
+    const char *a = "ChuckleCrack ";
+    for (unsigned i = 0; a[i] && p < sizeof(msg) - 1; i++) msg[p++] = a[i];
+    for (unsigned i = 0; VER[i] && p < sizeof(msg) - 1; i++) msg[p++] = VER[i];
+    const char *b = " 已加载\nhooks=";
+    for (unsigned i = 0; b[i] && p < sizeof(msg) - 1; i++) msg[p++] = b[i];
+    if (g_hookCount >= 10) msg[p++] = (char)('0' + (g_hookCount / 10) % 10);
+    msg[p++] = (char)('0' + g_hookCount % 10);
+    const char *c2 = "\nstatus: ";
+    for (unsigned i = 0; c2[i] && p < sizeof(msg) - 1; i++) msg[p++] = c2[i];
+    const char *st = g_goodStatus ? "good" : "none";
+    for (unsigned i = 0; st[i] && p < sizeof(msg) - 1; i++) msg[p++] = st[i];
+    const char *c3 = "\nlog: Documents/chuckle_crack.log";
+    for (unsigned i = 0; c3[i] && p < sizeof(msg) - 1; i++) msg[p++] = c3[i];
+    msg[p] = 0;
+
+    id alert = ((id (*)(id, SEL, id, id, long))objc_msgSend)((id)acCls,
+        SELNAME("alertControllerWithTitle:message:preferredStyle:"), nsstr("ChuckleCrack"), nsstr(msg), 1L);
+    id ok = ((id (*)(id, SEL, id, long, id))objc_msgSend)((id)actCls,
+        SELNAME("actionWithTitle:style:handler:"), nsstr("OK"), 0L, (id)0);
+    if (!alert || !ok) return;
+    ((void (*)(id, SEL, id))objc_msgSend)(alert, SELNAME("addAction:"), ok);
+    ((void (*)(id, SEL, id, BOOL, id))objc_msgSend)(root, SELNAME("presentViewController:animated:completion:"), alert, 1, (id)0);
 }
 
 static void *poll_thread(void *arg) {
