@@ -34,6 +34,13 @@ jobs:
           llvm-objdump --macho --private-headers dist/ChuckleCrack.dylib | head -80 || true
           llvm-objdump --macho --dylibs-used dist/ChuckleCrack.dylib || true
 
+      - name: fix load commands (add LC_LOAD_DYLIB)
+        run: |
+          set -eux
+          python3 add_load_dylibs.py dist/ChuckleCrack.dylib
+          python3 add_load_dylibs.py dist/ChuckleNoop.dylib
+          llvm-objdump --macho --dylibs-used dist/ChuckleCrack.dylib || true
+
       - name: ad-hoc sign (rcodesign)
         run: |
           set -eux
