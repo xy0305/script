@@ -322,11 +322,16 @@ static void dump_defaults(void) {
         if (!ks) continue;
         if (!(strstr_(ks, "purchase") || strstr_(ks, "premium") || strstr_(ks, "subscri") ||
               strstr_(ks, "vip") || strstr_(ks, "activat") || strstr_(ks, "prime"))) continue;
+        const char *vs = "nil";
         id v = ((id (*)(id, SEL, id))objc_msgSend)(dict, SELNAME("objectForKey:"), k);
-        const char *vs = v ? ((const char *(*)(id, SEL))objc_msgSend)(v, SELNAME("description")) == 0 ? "" :
-                            ((const char *(*)(id, SEL))objc_msgSend)(
-                                ((id (*)(id, SEL))objc_msgSend)(v, SELNAME("description")), SELNAME("UTF8String")) : "nil";
-        logline("  [ud] %s = %s", ks, vs ? vs : "?");
+        if (v) {
+            id desc = ((id (*)(id, SEL))objc_msgSend)(v, SELNAME("description"));
+            if (desc) {
+                const char *tmp = ((const char *(*)(id, SEL))objc_msgSend)(desc, SELNAME("UTF8String"));
+                if (tmp) vs = tmp;
+            }
+        }
+        logline("  [ud] %s = %s", ks, vs);
     }
 }
 
