@@ -18,6 +18,7 @@ typedef unsigned int uint32_t;
 
 /* ---- libc ---- */
 extern void *malloc(size_t);
+extern int strncmp(const char *, const char *, unsigned long);
 extern void free(void *);
 extern int vsnprintf(char *, size_t, const char *, va_list);
 extern int open(const char *, int, ...);
