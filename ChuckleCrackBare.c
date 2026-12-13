@@ -144,17 +144,17 @@ static void hook_bool(Class c, const char *selname, BOOL value) {
     if (!t) return;
     while (*t && (*t == 'r' || *t == 'n' || *t == 'N' || *t == 'o' || *t == 'O' || *t == 'V')) t++;
     if (!(*t == 'B' || *t == 'c' || *t == 'C')) { logline("[chuckle] skip non-bool %s", selname); return; }
-    method_setImplementation(m, value ? ret_yes : ret_no);
+    method_setImplementation(m, (IMP)(void (*)(void))(value ? ret_yes : ret_no));
     logline("[chuckle] force %s = %d", selname, (int)value);
 }
 
 static void install(Class bean, Class mgr) {
-    hook_instance(mgr, "setSubscriptionsBean:", (IMP)h_setBean, &o_setBean);
-    hook_instance(mgr, "handleAppPurchaseSubscriptionsBean:silent:", (IMP)h_handle, &o_handle);
-    hook_instance(mgr, "handleSubscriptionResponseSilent:response:", (IMP)h_resp, &o_resp);
-    hook_instance(mgr, "refreshPurchaseStatus", (IMP)h_refresh, &o_refresh);
-    hook_instance(mgr, "setPurchaseStatus:", (IMP)h_status, &o_status);
-    hook_instance(mgr, "validateAPPurchaseSilent:transactionId:isTest:completionHandler:", (IMP)h_val, &o_val);
+    hook_instance(mgr, "setSubscriptionsBean:", (IMP)(void (*)(void))h_setBean, &o_setBean);
+    hook_instance(mgr, "handleAppPurchaseSubscriptionsBean:silent:", (IMP)(void (*)(void))h_handle, &o_handle);
+    hook_instance(mgr, "handleSubscriptionResponseSilent:response:", (IMP)(void (*)(void))h_resp, &o_resp);
+    hook_instance(mgr, "refreshPurchaseStatus", (IMP)(void (*)(void))h_refresh, &o_refresh);
+    hook_instance(mgr, "setPurchaseStatus:", (IMP)(void (*)(void))h_status, &o_status);
+    hook_instance(mgr, "validateAPPurchaseSilent:transactionId:isTest:completionHandler:", (IMP)(void (*)(void))h_val, &o_val);
 
     hook_bool(bean, "isExpire", 0);
     hook_bool(bean, "isExpireByLocaleTime", 0);
@@ -178,9 +178,9 @@ static void *poll_thread(void *arg) {
 __attribute__((constructor)) static void entry(void) {
     /* iCloud / 容器兜底：entitlements 不全时防止 SDK 抛异常 */
     Class ubiq = (Class)objc_getClass("NSUbiquitousKeyValueStore");
-    if (ubiq) class_replaceMethod(object_getClass((id)ubiq), SELNAME("defaultStore"), (IMP)ret_nil, "@@:");
+    if (ubiq) class_replaceMethod(object_getClass((id)ubiq), SELNAME("defaultStore"), (IMP)(void (*)(void))ret_nil, "@@:");
     Class fm = (Class)objc_getClass("NSFileManager");
-    if (fm) class_replaceMethod(fm, SELNAME("URLForUbiquityContainerIdentifier:"), (IMP)ret_nil, "@@:@");
+    if (fm) class_replaceMethod(fm, SELNAME("URLForUbiquityContainerIdentifier:"), (IMP)(void (*)(void))ret_nil, "@@:@");
 
     unsigned long th;
     pthread_create(&th, 0, poll_thread, 0);
