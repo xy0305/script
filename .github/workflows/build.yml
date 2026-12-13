@@ -28,8 +28,13 @@ jobs:
           clang -target arm64-apple-ios16.0 -dynamiclib -nostdlib -fuse-ld=lld \
             -Wl,-undefined,dynamic_lookup \
             -Wl,-platform_version,ios,16.0,16.0 \
-            -Wl,-install_name,@executable_path/ChuckleNoop.dylib \
-            -O2 -g0 -o dist/ChuckleNoop.dylib ChuckleNoop.c
+            -Wl,-install_name,@executable_path/ChuckleProbe.dylib \
+            -O2 -g0 -o dist/ChuckleProbe.dylib ChuckleProbe.c
+          clang -target arm64-apple-ios16.0 -dynamiclib -nostdlib -fuse-ld=lld \
+            -Wl,-undefined,dynamic_lookup \
+            -Wl,-platform_version,ios,16.0,16.0 \
+            -Wl,-install_name,@executable_path/ChucklePatch.dylib \
+            -O2 -g0 -DMODE_PATCH -o dist/ChucklePatch.dylib ChuckleProbe.c
           file dist/ChuckleCrack.dylib
           llvm-objdump --macho --private-headers dist/ChuckleCrack.dylib | head -80 || true
           llvm-objdump --macho --dylibs-used dist/ChuckleCrack.dylib || true
@@ -38,7 +43,8 @@ jobs:
         run: |
           set -eux
           python3 add_load_dylibs.py dist/ChuckleCrack.dylib
-          python3 add_load_dylibs.py dist/ChuckleNoop.dylib
+          python3 add_load_dylibs.py dist/ChuckleProbe.dylib
+          python3 add_load_dylibs.py dist/ChucklePatch.dylib
           llvm-objdump --macho --dylibs-used dist/ChuckleCrack.dylib || true
 
       - name: ad-hoc sign (rcodesign)
