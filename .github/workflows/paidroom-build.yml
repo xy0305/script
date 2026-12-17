@@ -1,0 +1,59 @@
+name: paidroom-build
+
+on:
+  push:
+    branches: [paidroom-build]
+  workflow_dispatch:
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install toolchain
+        run: |
+          set -eux
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq clang lld llvm file python3 unzip zip
+          clang --version
+
+      - name: Cross build arm64 iOS dylib
+        run: |
+          set -eux
+          mkdir -p dist
+          clang -target arm64-apple-ios14.0 -dynamiclib -nostdlib -fuse-ld=lld \
+            -fblocks -Wl,-undefined,dynamic_lookup \
+            -Wl,-platform_version,ios,14.0,14.0 \
+            -Wl,-install_name,@executable_path/PaidRoomUnlock.dylib \
+            -O2 -g0 -o dist/PaidRoomUnlock.dylib paidroom/PaidRoomBare.c
+          python3 paidroom/add_load_dylibs.py dist/PaidRoomUnlock.dylib
+          file dist/PaidRoomUnlock.dylib
+          llvm-objdump --macho --private-headers dist/PaidRoomUnlock.dylib | head -80 || true
+          llvm-objdump --macho --dylibs-used dist/PaidRoomUnlock.dylib || true
+
+      - name: Ad-hoc sign dylib (rcodesign)
+        run: |
+          set -eux
+          curl -sSL -o rc.tgz 'https://github.com/indygreg/apple-platform-rs/releases/download/apple-codesign%2F0.29.0/apple-codesign-0.29.0-x86_64-unknown-linux-musl.tar.gz'
+          tar xzf rc.tgz
+          RC=$(find . -name rcodesign -type f | head -1)
+          chmod +x "$RC"
+          "$RC" sign dist/PaidRoomUnlock.dylib
+          ls -l dist
+
+      - name: Inject into IPA
+        run: |
+          set -eux
+          cd paidroom
+          python3 inject_ipa.py xiaodaji.ipa ../dist/PaidRoomUnlock.dylib xiaodaji_paidroom.ipa
+          ls -lh xiaodaji_paidroom.ipa
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: paidroom-ipa
+          path: |
+            paidroom/xiaodaji_paidroom.ipa
+            dist/PaidRoomUnlock.dylib
+          retention-days: 14

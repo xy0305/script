@@ -1,0 +1,488 @@
+// PaidRoomBare.c — 无 SDK 依赖版收费房绕过插件 (arm64 iOS dylib)
+// 目标: com.LiveAudience (小红帽/小妲己) 1.20.0 (284)
+// 编译: clang -target arm64-apple-ios14.0 -dynamiclib -nostdlib -fuse-ld=lld -fblocks \
+//        -Wl,-undefined,dynamic_lookup -Wl,-platform_version,ios,14.0,14.0 \
+//        -Wl,-install_name,@executable_path/PaidRoomUnlock.dylib -O2 -o PaidRoomUnlock.dylib PaidRoomBare.c
+// 之后用 add_load_dylibs.py 补 LC_LOAD_DYLIB(libobjc/Foundation/UIKit/libSystem)
+
+typedef signed char BOOL;
+typedef unsigned char uint8_t;
+typedef unsigned long NSUInteger;
+typedef long NSInteger;
+typedef struct objc_object *id;
+typedef struct objc_selector *SEL;
+typedef struct objc_class *Class;
+typedef void (*IMP)(void);
+typedef void (^CompletionBlock)(id data, id response, id error);
+typedef id (*JSONParseFn)(id self, SEL cmd, id data, NSUInteger opts, void *err);
+
+#ifndef NULL
+#define NULL ((void *)0)
+#endif
+
+extern void *malloc(unsigned long);
+extern void free(void *);
+extern void *memcpy(void *, const void *, unsigned long);
+extern unsigned long strlen(const char *);
+extern int strcmp(const char *, const char *);
+extern void NSLog(id fmt, ...);
+
+extern id objc_getClass(const char *);
+extern SEL sel_registerName(const char *);
+extern Class object_getClass(id);
+extern void *class_getInstanceMethod(Class, SEL);
+extern Class class_getSuperclass(Class);
+extern void *class_getClassMethod(Class, SEL);
+extern IMP method_getImplementation(void *);
+extern IMP method_setImplementation(void *, IMP);
+extern id objc_msgSend(id, SEL, ...);
+extern id objc_storeWeak(id *location, id obj);
+extern id objc_loadWeakRetained(id *location);
+extern void objc_release(id obj);
+extern void *objc_autoreleasePoolPush(void);
+extern void objc_autoreleasePoolPop(void *pool);
+
+extern void *dispatch_get_main_queue(void);
+extern void *dispatch_source_create(unsigned long type, unsigned long handle, unsigned long mask, void *queue);
+extern void dispatch_source_set_timer(void *src, unsigned long long start, unsigned long long interval, unsigned long long leeway);
+extern void dispatch_source_set_event_handler_f(void *src, void (*handler)(void *));
+extern void dispatch_resume(void *src);
+extern unsigned long long dispatch_time(unsigned long long when, long long delta);
+
+extern void *_Block_copy(const void *aBlock);
+extern void _Block_release(const void *aBlock);
+
+#define CALL0(o, s) ((id(*)(id, SEL))objc_msgSend)((id)(o), (s))
+#define CALL1(o, s, a) ((id(*)(id, SEL, id))objc_msgSend)((id)(o), (s), (id)(a))
+#define CALL2(o, s, a, b) ((id(*)(id, SEL, id, id))objc_msgSend)((id)(o), (s), (id)(a), (id)(b))
+#define CALL_UL0(o, s) ((NSUInteger(*)(id, SEL))objc_msgSend)((id)(o), (s))
+#define CALL_BOOL0(o, s) ((BOOL(*)(id, SEL))objc_msgSend)((id)(o), (s))
+#define CALL_BOOL1(o, s, a) ((BOOL(*)(id, SEL, id))objc_msgSend)((id)(o), (s), (id)(a))
+
+static Class g_NSDictionary, g_NSArray, g_NSNumber, g_NSString, g_NSJSONSerialization;
+static SEL s_isKindOfClass, s_mutableCopy, s_allKeys, s_count, s_objectAtIndex, s_objectForKey,
+           s_setObjectForKey, s_UTF8String, s_dataUsingEncoding, s_length, s_bytes,
+           s_stringWithUTF8String, s_numberWithBool, s_numberWithInt, s_numberWithLongLong,
+           s_boolValue, s_replaceObjectAtIndex, s_JSONObjectWithData, s_dataWithJSONObject,
+           s_dataTaskWithRequest, s_dataTaskWithURL, s_URL, s_absoluteString, s_init;
+
+static id g_key_allowed, g_key_empty;
+
+/* ------------------------- basic helpers ------------------------- */
+
+static int is_kind(id o, Class c) {
+    if (!o || !c) return 0;
+    return CALL_BOOL1(o, s_isKindOfClass, (id)c) ? 1 : 0;
+}
+
+static const char *utf8(id s) {
+    if (!s) return 0;
+    if (!is_kind(s, g_NSString)) return 0;
+    const char *p = ((const char *(*)(id, SEL))objc_msgSend)(s, s_UTF8String);
+    return p ? p : "";
+}
+
+static id nsstr(const char *c) {
+    if (!c || !g_NSString) return 0;
+    return ((id(*)(id, SEL, const char *))objc_msgSend)((id)g_NSString, s_stringWithUTF8String, c);
+}
+
+static id num_bool(int b) {
+    return ((id(*)(id, SEL, BOOL))objc_msgSend)((id)g_NSNumber, s_numberWithBool, b ? 1 : 0);
+}
+static id num_int(int v) {
+    return ((id(*)(id, SEL, int))objc_msgSend)((id)g_NSNumber, s_numberWithInt, v);
+}
+static id num_ll(long long v) {
+    return ((id(*)(id, SEL, long long))objc_msgSend)((id)g_NSNumber, s_numberWithLongLong, v);
+}
+
+static void plog(const char *msg) {
+    id fmt = nsstr("[PaidRoom] %s\n");
+    if (fmt && msg) NSLog(fmt, msg);
+}
+
+static int contains_ci(const char *h, const char *n) {
+    if (!h || !n) return 0;
+    for (; *h; h++) {
+        const char *a = h, *b = n;
+        while (*a && *b) {
+            char ca = *a, cb = *b;
+            if (ca >= 'A' && ca <= 'Z') ca += 32;
+            if (cb >= 'A' && cb <= 'Z') cb += 32;
+            if (ca != cb) break;
+            a++; b++;
+        }
+        if (!*b) return 1;
+    }
+    return 0;
+}
+
+static int is_private_url(const char *u) {
+    if (!u || !*u) return 0;
+    return contains_ci(u, "/private/") || contains_ci(u, "checkprivate") ||
+           contains_ci(u, "getprivatelimit") || contains_ci(u, "previewprivateroom") ||
+           contains_ci(u, "checkusermoney") || contains_ci(u, "checkuserpoint") ||
+           contains_ci(u, "checkvideomoney") || contains_ci(u, "checkvideopoint");
+}
+
+static int maybe_room_url(const char *u) {
+    if (!u || !*u) return 0;
+    return contains_ci(u, "room") || contains_ci(u, "live") || contains_ci(u, "charge") ||
+           contains_ci(u, "ticket") || contains_ci(u, "stream") || contains_ci(u, "enter");
+}
+
+static int looks_paid(const char *t) {
+    if (!t) return 0;
+    return contains_ci(t, "sim_chat") || contains_ci(t, "coins_required") ||
+           contains_ci(t, "preview_time") || contains_ci(t, "prerequisite") ||
+           contains_ci(t, "\"allowed\"");
+}
+
+/* ------------------------- JSON rewriting ------------------------- */
+
+static JSONParseFn g_orig_json_imp = 0;
+
+static id patch_value(id obj, int force, int *changed);
+
+static id patch_dict(id dict, int force, int *changed) {
+    id keys = CALL0(dict, s_allKeys);
+    NSUInteger n = keys ? CALL_UL0(keys, s_count) : 0;
+    id mut = 0;
+
+    for (NSUInteger i = 0; i < n; i++) {
+        id k = ((id(*)(id, SEL, NSUInteger))objc_msgSend)(keys, s_objectAtIndex, i);
+        const char *ks = utf8(k);
+        if (!ks || !*ks) continue;
+        id v = CALL1(dict, s_objectForKey, k);
+        id nv = 0;
+        int replace = 0;
+
+        if (strcmp(ks, "allowed") == 0) {
+            int truthy = (v && is_kind(v, g_NSNumber) && CALL_BOOL0(v, s_boolValue));
+            if (!truthy) { nv = num_bool(1); replace = 1; }
+        } else if (strcmp(ks, "coins_required") == 0 || strcmp(ks, "coins_spent") == 0) {
+            nv = num_int(0); replace = 1;
+        } else if (strcmp(ks, "preview_time") == 0 || strcmp(ks, "previewTime") == 0) {
+            nv = num_ll(86400); replace = 1;
+        } else if (strcmp(ks, "prerequisite") == 0) {
+            nv = g_key_empty; replace = 1;
+        } else if (strcmp(ks, "fanclub_enabled") == 0) {
+            nv = num_int(0); replace = 1;
+        } else if (strcmp(ks, "code") == 0 || strcmp(ks, "status") == 0 || strcmp(ks, "errno") == 0 ||
+                   strcmp(ks, "error_code") == 0 || strcmp(ks, "errcode") == 0 || strcmp(ks, "ret") == 0 ||
+                   strcmp(ks, "resultCode") == 0) {
+            nv = num_int(0); replace = 1;
+        } else if (strcmp(ks, "success") == 0 || strcmp(ks, "ok") == 0 || strcmp(ks, "valid") == 0 ||
+                   strcmp(ks, "pass") == 0 || strcmp(ks, "is_valid") == 0 || strcmp(ks, "is_pass") == 0 ||
+                   strcmp(ks, "correct") == 0 || strcmp(ks, "password_correct") == 0 ||
+                   strcmp(ks, "isPasswordCorrect") == 0) {
+            nv = num_bool(1); replace = 1;
+        } else if (strcmp(ks, "data") == 0 && force && is_kind(v, g_NSDictionary)) {
+            id dd = CALL0(v, s_mutableCopy);
+            if (dd) {
+                if (!CALL1(dd, s_objectForKey, g_key_allowed))
+                    ((void(*)(id, SEL, id, id))objc_msgSend)(dd, s_setObjectForKey, num_bool(1), g_key_allowed);
+                int cc = 0;
+                id pd = patch_value(dd, force, &cc);
+                if (pd && pd != dd) objc_release(dd);
+                if (pd) { nv = pd; replace = 1; *changed = 1; }
+            }
+        } else if (is_kind(v, g_NSDictionary) || is_kind(v, g_NSArray)) {
+            int cc = 0;
+            id pv = patch_value(v, force, &cc);
+            if (cc) { nv = pv; replace = 1; }
+        }
+
+        if (replace && (nv || 0)) {
+            if (!mut) mut = CALL0(dict, s_mutableCopy);
+            if (mut) {
+                ((void(*)(id, SEL, id, id))objc_msgSend)(mut, s_setObjectForKey, nv, k);
+                *changed = 1;
+            }
+        }
+    }
+    if (mut) return mut;
+    return dict;
+}
+
+static id patch_value(id obj, int force, int *changed) {
+    if (!obj) return obj;
+    if (is_kind(obj, g_NSDictionary)) return patch_dict(obj, force, changed);
+    if (is_kind(obj, g_NSArray)) {
+        NSUInteger n = CALL_UL0(obj, s_count);
+        id mut = 0;
+        for (NSUInteger i = 0; i < n; i++) {
+            id v = ((id(*)(id, SEL, NSUInteger))objc_msgSend)(obj, s_objectAtIndex, i);
+            int cc = 0;
+            id nv = patch_value(v, force, &cc);
+            if (cc) {
+                if (!mut) mut = CALL0(obj, s_mutableCopy);
+                if (mut) {
+                    ((void(*)(id, SEL, NSUInteger, id))objc_msgSend)(mut, s_replaceObjectAtIndex, i, nv);
+                    *changed = 1;
+                }
+            }
+        }
+        if (mut) return mut;
+    }
+    return obj;
+}
+
+static id PatchJSONData(id data, int force) {
+    if (!data || !g_orig_json_imp || !g_NSJSONSerialization) return 0;
+    NSUInteger len = CALL_UL0(data, s_length);
+    if (len < 2) return 0;
+    const unsigned char *p = ((const unsigned char *(*)(id, SEL))objc_msgSend)(data, s_bytes);
+    if (!p) return 0;
+    NSUInteger i = 0;
+    while (i < len && (p[i] == ' ' || p[i] == '\t' || p[i] == '\r' || p[i] == '\n')) i++;
+    if (i >= len || (p[i] != '{' && p[i] != '[')) return 0;
+
+    char *buf = (char *)malloc(len + 1);
+    if (!buf) return 0;
+    memcpy(buf, p, len);
+    buf[len] = 0;
+    int paid = force || looks_paid(buf);
+    if (!paid) { free(buf); return 0; }
+
+    id obj = ((id(*)(id, SEL, id, NSUInteger, void *))objc_msgSend)(
+        (id)g_NSJSONSerialization, s_JSONObjectWithData, data, 0, 0);
+    free(buf);
+    if (!obj) return 0;
+
+    int changed = 0;
+    id patched = patch_value(obj, paid, &changed);
+    if (!changed || !patched) return 0;
+
+    id out = ((id(*)(id, SEL, id, NSUInteger, void *))objc_msgSend)(
+        (id)g_NSJSONSerialization, s_dataWithJSONObject, patched, 0, 0);
+    objc_release(patched);
+    if (out) plog("patched JSON response");
+    return out;
+}
+
+static id repl_jsonObject(id self, SEL _cmd, id data, NSUInteger opts, void *err) {
+    id patched = data ? PatchJSONData(data, 0) : 0;
+    return ((id(*)(id, SEL, id, NSUInteger, void *))g_orig_json_imp)(
+        self, _cmd, patched ? patched : data, opts, err);
+}
+
+/* ------------------------- NSURLSession hooks ------------------------- */
+
+typedef id (*DataTaskReqFn)(id, SEL, id, CompletionBlock);
+typedef id (*DataTaskURLFn)(id, SEL, id, CompletionBlock);
+
+static Class g_reqCls[8]; static IMP g_reqOrig[8]; static int g_reqCount;
+static Class g_urlCls[8]; static IMP g_urlOrig[8]; static int g_urlCount;
+
+static IMP find_orig(Class c, Class *cls, IMP *imp, int n) {
+    for (Class k = c; k; k = class_getSuperclass(k)) {
+        for (int i = 0; i < n; i++) if (cls[i] == k) return imp[i];
+    }
+    return 0;
+}
+
+static const char *req_url_cstr(id req) {
+    if (!req) return "";
+    id url = CALL0(req, s_URL);
+    if (!url) return "";
+    id s = CALL0(url, s_absoluteString);
+    const char *u = s ? utf8(s) : 0;
+    return u ? u : "";
+}
+
+static id repl_dataTaskReq(id self, SEL _cmd, id req, CompletionBlock completion) {
+    IMP oi = find_orig(object_getClass(self), g_reqCls, g_reqOrig, g_reqCount);
+    if (!oi) return 0;
+    DataTaskReqFn orig = (DataTaskReqFn)oi;
+    const char *url = req_url_cstr(req);
+    int priv = is_private_url(url);
+    if (!priv && !maybe_room_url(url)) return orig(self, _cmd, req, completion);
+    if (!completion) return orig(self, _cmd, req, completion);
+
+    int force = priv;
+    CompletionBlock captured = completion;
+    void (^wrapper)(id, id, id) = ^(id data, id resp, id err) {
+        id pd = PatchJSONData(data, force);
+        captured(pd ? pd : data, resp, err);
+    };
+    CompletionBlock copied = (CompletionBlock)_Block_copy((const void *)wrapper);
+    id task = orig(self, _cmd, req, copied);
+    _Block_release((const void *)copied);
+    return task;
+}
+
+static id repl_dataTaskURL(id self, SEL _cmd, id url, CompletionBlock completion) {
+    IMP oi = find_orig(object_getClass(self), g_urlCls, g_urlOrig, g_urlCount);
+    if (!oi) return 0;
+    DataTaskURLFn orig = (DataTaskURLFn)oi;
+    id s = url ? CALL0(url, s_absoluteString) : 0;
+    const char *u = s ? utf8(s) : "";
+    int priv = is_private_url(u);
+    if (!priv && !maybe_room_url(u)) return orig(self, _cmd, url, completion);
+    if (!completion) return orig(self, _cmd, url, completion);
+
+    int force = priv;
+    CompletionBlock captured = completion;
+    void (^wrapper)(id, id, id) = ^(id data, id resp, id err) {
+        id pd = PatchJSONData(data, force);
+        captured(pd ? pd : data, resp, err);
+    };
+    CompletionBlock copied = (CompletionBlock)_Block_copy((const void *)wrapper);
+    id task = orig(self, _cmd, url, copied);
+    _Block_release((const void *)copied);
+    return task;
+}
+
+static void hook_dylib(Class cls, SEL sel, IMP repl, Class *arrCls, IMP *arrOrig, int *count) {
+    if (!cls || !repl || *count >= 8) return;
+    void *m = class_getInstanceMethod(cls, sel);
+    if (!m) return;
+    IMP imp = method_getImplementation(m);
+    if (imp == repl) return;
+    for (int i = 0; i < *count; i++) if (arrOrig[i] == imp) return;
+    method_setImplementation(m, repl);
+    arrCls[*count] = cls;
+    arrOrig[*count] = imp;
+    (*count)++;
+}
+
+/* ------------------------- LiveRoomGuard / ViewModel ------------------------- */
+
+static Class g_guardCls, g_vmCls;
+static id *g_guardSlot, *g_vmSlot;
+typedef id (*InitFn)(id, SEL);
+static InitFn g_orig_init = 0;
+
+static void force_guard(id o) {
+    if (!o) return;
+    uint8_t *p = (uint8_t *)o;
+    p[0x150] = 1; // tryWatching
+    p[0x151] = 1; // passwordConfirmed
+}
+static void force_vm(id o) {
+    if (!o) return;
+    uint8_t *p = (uint8_t *)o;
+    p[0x81] = 0; // privateType = normal
+}
+
+static id repl_init(id self, SEL _cmd) {
+    id r = g_orig_init(self, _cmd);
+    if (!r) return r;
+    Class c = object_getClass(r);
+    if (g_guardCls && c == g_guardCls && g_guardSlot) {
+        objc_storeWeak(g_guardSlot, r);
+        force_guard(r);
+        plog("captured LiveRoomGuard");
+    } else if (g_vmCls && c == g_vmCls && g_vmSlot) {
+        objc_storeWeak(g_vmSlot, r);
+        force_vm(r);
+        plog("captured BaseRoomViewModel");
+    }
+    return r;
+}
+
+static void keepalive_tick(void *ctx) {
+    (void)ctx;
+    if (g_guardSlot) {
+        id g = objc_loadWeakRetained(g_guardSlot);
+        if (g) { force_guard(g); objc_release(g); }
+    }
+    if (g_vmSlot) {
+        id v = objc_loadWeakRetained(g_vmSlot);
+        if (v) { force_vm(v); objc_release(v); }
+    }
+}
+
+/* ------------------------- install ------------------------- */
+
+static void init_globals(void) {
+    g_NSDictionary = (Class)objc_getClass("NSDictionary");
+    g_NSArray = (Class)objc_getClass("NSArray");
+    g_NSNumber = (Class)objc_getClass("NSNumber");
+    g_NSString = (Class)objc_getClass("NSString");
+    g_NSJSONSerialization = (Class)objc_getClass("NSJSONSerialization");
+
+    s_isKindOfClass = sel_registerName("isKindOfClass:");
+    s_mutableCopy = sel_registerName("mutableCopy");
+    s_allKeys = sel_registerName("allKeys");
+    s_count = sel_registerName("count");
+    s_objectAtIndex = sel_registerName("objectAtIndex:");
+    s_objectForKey = sel_registerName("objectForKey:");
+    s_setObjectForKey = sel_registerName("setObject:forKey:");
+    s_UTF8String = sel_registerName("UTF8String");
+    s_dataUsingEncoding = sel_registerName("dataUsingEncoding:");
+    s_length = sel_registerName("length");
+    s_bytes = sel_registerName("bytes");
+    s_stringWithUTF8String = sel_registerName("stringWithUTF8String:");
+    s_numberWithBool = sel_registerName("numberWithBool:");
+    s_numberWithInt = sel_registerName("numberWithInt:");
+    s_numberWithLongLong = sel_registerName("numberWithLongLong:");
+    s_boolValue = sel_registerName("boolValue");
+    s_replaceObjectAtIndex = sel_registerName("replaceObjectAtIndex:withObject:");
+    s_JSONObjectWithData = sel_registerName("JSONObjectWithData:options:error:");
+    s_dataWithJSONObject = sel_registerName("dataWithJSONObject:options:error:");
+    s_dataTaskWithRequest = sel_registerName("dataTaskWithRequest:completionHandler:");
+    s_dataTaskWithURL = sel_registerName("dataTaskWithURL:completionHandler:");
+    s_URL = sel_registerName("URL");
+    s_absoluteString = sel_registerName("absoluteString");
+    s_init = sel_registerName("init");
+
+    g_key_allowed = nsstr("allowed");
+    g_key_empty = nsstr("");
+}
+
+__attribute__((constructor)) static void paidroom_init(void) {
+    void *pool = objc_autoreleasePoolPush();
+    init_globals();
+
+    /* 1) JSONSerialization hook */
+    if (g_NSJSONSerialization) {
+        void *m = class_getClassMethod(g_NSJSONSerialization, s_JSONObjectWithData);
+        if (m) {
+            g_orig_json_imp = (JSONParseFn)method_getImplementation(m);
+            method_setImplementation(m, (IMP)repl_jsonObject);
+            plog("hooked JSONSerialization");
+        }
+    }
+
+    /* 2) NSURLSession hooks */
+    const char *names[] = {"NSURLSession", "__NSCFURLSession", "__NSURLSession", "NSURLSessionDataTask", "__NSCFURLSessionDataTask", 0};
+    for (int i = 0; names[i]; i++) {
+        Class c = (Class)objc_getClass(names[i]);
+        if (!c) continue;
+        hook_dylib(c, s_dataTaskWithRequest, (IMP)repl_dataTaskReq, g_reqCls, g_reqOrig, &g_reqCount);
+        hook_dylib(c, s_dataTaskWithURL, (IMP)repl_dataTaskURL, g_urlCls, g_urlOrig, &g_urlCount);
+    }
+    plog("hooked NSURLSession paths");
+
+    /* 3) NSObject init hook */
+    Class nso = (Class)objc_getClass("NSObject");
+    if (nso) {
+        void *m = class_getInstanceMethod(nso, s_init);
+        if (m) {
+            g_orig_init = (InitFn)method_getImplementation(m);
+            method_setImplementation(m, (IMP)repl_init);
+            g_guardCls = (Class)objc_getClass("_TtC13Live_Audience13LiveRoomGuard");
+            g_vmCls = (Class)objc_getClass("_TtC13Live_Audience17BaseRoomViewModel");
+            g_guardSlot = (id *)malloc(sizeof(id));
+            g_vmSlot = (id *)malloc(sizeof(id));
+            if (g_guardSlot) g_guardSlot[0] = 0;
+            if (g_vmSlot) g_vmSlot[0] = 0;
+            plog("hooked NSObject init");
+        }
+    }
+
+    /* 4) keepalive timer 25ms */
+    if (g_guardSlot || g_vmSlot) {
+        void *q = dispatch_get_main_queue();
+        void *src = dispatch_source_create(0, 0, 0, q);
+        if (src) {
+            dispatch_source_set_timer(src, dispatch_time(0, 0), 25ull * 1000000ull, 10ull * 1000000ull);
+            dispatch_source_set_event_handler_f(src, keepalive_tick);
+            dispatch_resume(src);
+        }
+    }
+    objc_autoreleasePoolPop(pool);
+}
