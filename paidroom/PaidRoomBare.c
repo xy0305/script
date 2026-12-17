@@ -39,6 +39,7 @@ extern id objc_msgSend(id, SEL, ...);
 extern id objc_storeWeak(id *location, id obj);
 extern id objc_loadWeakRetained(id *location);
 extern void objc_release(id obj);
+extern id objc_retain(id obj);
 extern void *objc_autoreleasePoolPush(void);
 extern void objc_autoreleasePoolPop(void *pool);
 
@@ -431,8 +432,12 @@ static void init_globals(void) {
     s_absoluteString = sel_registerName("absoluteString");
     s_init = sel_registerName("init");
 
-    g_key_allowed = nsstr("allowed");
-    g_key_empty = nsstr("");
+    id ka = nsstr("allowed");
+    id ke = nsstr("");
+    if (ka) objc_retain(ka);
+    if (ke) objc_retain(ke);
+    g_key_allowed = ka;
+    g_key_empty = ke;
 }
 
 __attribute__((constructor)) static void paidroom_init(void) {
@@ -445,7 +450,7 @@ __attribute__((constructor)) static void paidroom_init(void) {
         if (m) {
             g_orig_json_imp = (JSONParseFn)method_getImplementation(m);
             method_setImplementation(m, (IMP)repl_jsonObject);
-            plog("hooked JSONSerialization");
+            plog("v2 hooked JSONSerialization");
         }
     }
 
@@ -486,5 +491,6 @@ __attribute__((constructor)) static void paidroom_init(void) {
             dispatch_resume(src);
         }
     }
+    plog("v2 ready");
     objc_autoreleasePoolPop(pool);
 }
