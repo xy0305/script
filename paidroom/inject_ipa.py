@@ -72,6 +72,7 @@ def main():
     ap.add_argument("--name", default="@executable_path/PaidRoomUnlock.dylib")
     ap.add_argument("--app-exe", default="Live-Audience", help="app 主程序名")
     ap.add_argument("--ldid", action="store_true", help="对二进制和 dylib 执行 ldid -S")
+    ap.add_argument("--frameworks", action="store_true", help="把 dylib 放到 .app/Frameworks/ 并配合 @rpath 名称")
     args = ap.parse_args()
 
     if not os.path.isfile(args.dylib):
@@ -94,7 +95,12 @@ def main():
         if not os.path.isfile(exe):
             sys.exit("主程序不存在: " + exe)
 
-        dst_dylib = os.path.join(app_dir, os.path.basename(args.name))
+        if args.frameworks:
+            fw_dir = os.path.join(app_dir, "Frameworks")
+            os.makedirs(fw_dir, exist_ok=True)
+            dst_dylib = os.path.join(fw_dir, os.path.basename(args.name))
+        else:
+            dst_dylib = os.path.join(app_dir, os.path.basename(args.name))
         shutil.copyfile(args.dylib, dst_dylib)
         add_load_dylib(exe, args.name)
 
