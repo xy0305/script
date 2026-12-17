@@ -43,7 +43,9 @@ extern void *objc_autoreleasePoolPush(void);
 extern void objc_autoreleasePoolPop(void *pool);
 
 extern void *dispatch_get_main_queue(void);
-extern void *dispatch_source_create(unsigned long type, unsigned long handle, unsigned long mask, void *queue);
+struct dispatch_source_type_s;
+extern struct dispatch_source_type_s _dispatch_source_type_timer;
+extern void *dispatch_source_create(const struct dispatch_source_type_s *type, unsigned long handle, unsigned long mask, void *queue);
 extern void dispatch_source_set_timer(void *src, unsigned long long start, unsigned long long interval, unsigned long long leeway);
 extern void dispatch_source_set_event_handler_f(void *src, void (*handler)(void *));
 extern void dispatch_resume(void *src);
@@ -477,7 +479,7 @@ __attribute__((constructor)) static void paidroom_init(void) {
     /* 4) keepalive timer 25ms */
     if (g_guardSlot || g_vmSlot) {
         void *q = dispatch_get_main_queue();
-        void *src = dispatch_source_create(0, 0, 0, q);
+        void *src = dispatch_source_create(&_dispatch_source_type_timer, 0, 0, q);
         if (src) {
             dispatch_source_set_timer(src, dispatch_time(0, 0), 25ull * 1000000ull, 10ull * 1000000ull);
             dispatch_source_set_event_handler_f(src, keepalive_tick);
