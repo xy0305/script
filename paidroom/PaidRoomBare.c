@@ -20,6 +20,8 @@ typedef id (*JSONParseFn)(id self, SEL cmd, id data, NSUInteger opts, void *err)
 #define NULL ((void *)0)
 #endif
 
+#define SPY_ONLY 1
+
 extern void *malloc(unsigned long);
 extern void free(void *);
 extern void *memcpy(void *, const void *, unsigned long);
@@ -32,6 +34,8 @@ extern SEL sel_registerName(const char *);
 extern Class object_getClass(id);
 extern void *class_getInstanceMethod(Class, SEL);
 extern Class class_getSuperclass(Class);
+extern int objc_getClassList(Class *buffer, int bufferCount);
+extern const char *class_getName(Class cls);
 extern void *class_getClassMethod(Class, SEL);
 extern IMP method_getImplementation(void *);
 extern IMP method_setImplementation(void *, IMP);
@@ -67,7 +71,7 @@ static SEL s_isKindOfClass, s_mutableCopy, s_allKeys, s_count, s_objectAtIndex, 
            s_stringWithUTF8String, s_numberWithBool, s_numberWithInt, s_numberWithLongLong,
            s_boolValue, s_replaceObjectAtIndex, s_JSONObjectWithData, s_dataWithJSONObject,
            s_dataTaskWithRequest, s_dataTaskWithURL, s_URL, s_absoluteString, s_init,
-           s_HTTPMethod, s_HTTPBody;
+           s_HTTPMethod, s_HTTPBody, s_allHTTPHeaderFields, s_description;
 
 static id g_key_allowed, g_key_empty;
 
@@ -157,7 +161,7 @@ static void spy_send(const char *tag, const char *text) {
     sa.sin_addr = 0x0100007Fu; /* 127.0.0.1 */
     for (int i = 0; i < 8; i++) sa.zero[i] = 0;
     if (connect(fd, &sa, 16) != 0) { close(fd); return; }
-    char body[1800];
+    char body[6000];
     int n = snprintf(body, sizeof(body), "%s %s", tag, text ? text : "");
     if (n < 0) n = 0;
     if (n > (int)sizeof(body) - 1) n = (int)sizeof(body) - 1;
@@ -211,11 +215,26 @@ static void spy_request(const char *tag, id req) {
             }
         }
     }
+    id headers = CALL0(req, s_allHTTPHeaderFields);
+    if (headers && n < (int)sizeof(buf) - 400) {
+        id desc = CALL0(headers, s_description);
+        const char *hs = desc ? utf8(desc) : 0;
+        if (hs && *hs) {
+            const char *h = " H=";
+            while (*h && n < (int)sizeof(buf) - 3) buf[n++] = *h++;
+            for (int j = 0; hs[j] && n < (int)sizeof(buf) - 3 && j < 350; j++) {
+                unsigned char c = (unsigned char)hs[j];
+                if (c == '\n' || c == '\r' || c == '\t') c = ' ';
+                buf[n++] = (char)c;
+            }
+        }
+    }
     buf[n] = 0;
     spy_send(tag, buf);
 }
 
 static int g_guardSpyCount = 0;
+static long long g_lastSpyPtid = -999;
 static void spy_guard(const char *tag, id o) {
     if (!o) return;
     unsigned char *p = (unsigned char *)o;
@@ -239,15 +258,15 @@ static void spy_guard(const char *tag, id o) {
 static void spy_data_preview(const char *tag, id data) {
     if (!data) return;
     NSUInteger len = CALL_UL0(data, s_length);
-    if (len < 2 || len > 6000) return;
+    if (len < 2 || len > 20000) return;
     const unsigned char *p = ((const unsigned char *(*)(id, SEL))objc_msgSend)(data, s_bytes);
     if (!p) return;
     NSUInteger i = 0;
     while (i < len && (p[i] == ' ' || p[i] == '\t' || p[i] == '\r' || p[i] == '\n')) i++;
     if (i >= len || (p[i] != '{' && p[i] != '[')) return;
     unsigned long n = len - i;
-    if (n > 900) n = 900;
-    char buf[1200];
+    if (n > 4000) n = 4000;
+    char buf[4300];
     int pos = snprintf(buf, sizeof(buf), "len=%lu ", (unsigned long)len);
     if (pos < 0) pos = 0;
     for (unsigned long j = 0; j < n && pos < (int)sizeof(buf) - 3; j++) {
@@ -257,9 +276,10 @@ static void spy_data_preview(const char *tag, id data) {
         buf[pos++] = (char)c;
     }
     buf[pos] = 0;
-    int interesting = looks_paid(buf) || contains_ci(buf, "\"code\"") ||
-                      contains_ci(buf, "\"msg\"") || contains_ci(buf, "private") ||
-                      contains_ci(buf, "room");
+    int interesting = contains_ci(buf, "\"code\"") || looks_paid(buf) ||
+                      contains_ci(buf, "pull_url") || contains_ci(buf, "lll_pull_url") ||
+                      contains_ci(buf, "private") || contains_ci(buf, "room") ||
+                      contains_ci(buf, "stream");
     if (!interesting) return;
     spy_send(tag, buf);
 }
@@ -392,9 +412,13 @@ static id PatchJSONData(id data, int force) {
 
 static id repl_jsonObject(id self, SEL _cmd, id data, NSUInteger opts, void *err) {
     if (data) spy_data_preview("json", data);
+#if SPY_ONLY
+    return ((id(*)(id, SEL, id, NSUInteger, void *))g_orig_json_imp)(self, _cmd, data, opts, err);
+#else
     id patched = data ? PatchJSONData(data, 0) : 0;
     return ((id(*)(id, SEL, id, NSUInteger, void *))g_orig_json_imp)(
         self, _cmd, patched ? patched : data, opts, err);
+#endif
 }
 
 /* ------------------------- NSURLSession hooks ------------------------- */
@@ -534,7 +558,42 @@ static void install_ui_probes(void) {
     probe_ui(VC, "showRefillForTicket:", (IMP)w_vc_refill_ticket, (IMP *)&o_vc_refill_ticket);
     probe_ui(PWD, "checkPasswordAction:", (IMP)w_pwd_check, (IMP *)&o_pwd_check);
     probe_ui(PWD, "closeView:", (IMP)w_pwd_close, (IMP *)&o_pwd_close);
-    spy_send("boot", "v7 ui probes installed");
+    spy_send("boot", "v8 spy-only ui probes installed");
+}
+
+typedef id (*DataTaskReqPlainFn)(id, SEL, id);
+static Class g_reqPlainCls[8]; static IMP g_reqPlainOrig[8]; static int g_reqPlainCount;
+
+static id repl_req_plain(id self, SEL _cmd, id req) {
+    IMP oi = find_orig(object_getClass(self), g_reqPlainCls, g_reqPlainOrig, g_reqPlainCount);
+    if (!oi) return 0;
+    spy_request("req-plain", req);
+    return ((DataTaskReqPlainFn)oi)(self, _cmd, req);
+}
+
+static void hook_selector_all_classes(SEL sel, IMP repl, Class *arrCls, IMP *arrOrig, int *count) {
+    if (!sel || !repl || *count >= 8) return;
+    int n = objc_getClassList(NULL, 0);
+    if (n <= 0 || n > 60000) return;
+    Class *buf = (Class *)malloc(sizeof(Class) * (unsigned long)n);
+    if (!buf) return;
+    int m = objc_getClassList(buf, n);
+    for (int i = 0; i < m && *count < 8; i++) {
+        Class c = buf[i];
+        if (!c) continue;
+        void *meth = class_getInstanceMethod(c, sel);
+        if (!meth) continue;
+        IMP imp = method_getImplementation(meth);
+        if (imp == repl) continue;
+        int dup = 0;
+        for (int j = 0; j < *count; j++) if (arrOrig[j] == imp) { dup = 1; break; }
+        if (dup) continue;
+        method_setImplementation(meth, repl);
+        arrCls[*count] = c;
+        arrOrig[*count] = imp;
+        (*count)++;
+    }
+    free(buf);
 }
 
 static void hook_dylib(Class cls, SEL sel, IMP repl, Class *arrCls, IMP *arrOrig, int *count) {
@@ -560,17 +619,23 @@ static InitFn g_orig_init = 0;
 static void force_guard(id o) {
     if (!o) return;
     uint8_t *p = (uint8_t *)o;
+#if !SPY_ONLY
     p[0x150] = 1; // tryWatching
     p[0x151] = 1; // passwordConfirmed
+#endif
     /* LiveRoomGuard.limit @0x88; PrivateLimitModel.ptid @+0 (Int64).
        Gate function (0x1002a48e0) switches on ptid: 2=ticket,3=level,4=time,
        anything else -> invoke playHandler directly. Zero ptid => play. */
+#if !SPY_ONLY
     *(unsigned long long *)(void *)(p + 0x88) = 0;
+#endif
 }
 static void force_vm(id o) {
     if (!o) return;
+#if !SPY_ONLY
     uint8_t *p = (uint8_t *)o;
     p[0x81] = 0; // privateType = normal
+#endif
 }
 
 static id repl_init(id self, SEL _cmd) {
@@ -594,7 +659,9 @@ static void keepalive_tick(void) {
     if (g_guardSlot) {
         id g = objc_loadWeakRetained(g_guardSlot);
         if (g) {
-            if (g_guardSpyCount < 40 && *(long long *)((uint8_t *)g + 0x88) != 0) {
+            long long curPtid = *(long long *)((uint8_t *)g + 0x88);
+            if (g_guardSpyCount < 40 && curPtid != g_lastSpyPtid) {
+                g_lastSpyPtid = curPtid;
                 g_guardSpyCount++;
                 spy_guard("guard-ptid", g);
             }
@@ -653,6 +720,8 @@ static void init_globals(void) {
     s_init = sel_registerName("init");
     s_HTTPMethod = sel_registerName("HTTPMethod");
     s_HTTPBody = sel_registerName("HTTPBody");
+    s_allHTTPHeaderFields = sel_registerName("allHTTPHeaderFields");
+    s_description = sel_registerName("description");
 
     id ka = nsstr("allowed");
     id ke = nsstr("");
@@ -672,7 +741,7 @@ __attribute__((constructor)) static void paidroom_init(void) {
         if (m) {
             g_orig_json_imp = (JSONParseFn)method_getImplementation(m);
             method_setImplementation(m, (IMP)repl_jsonObject);
-            plog("v7 hooked JSONSerialization");
+            plog("v8 spy-only hooked JSONSerialization");
         }
     }
 
@@ -685,6 +754,18 @@ __attribute__((constructor)) static void paidroom_init(void) {
         hook_dylib(c, s_dataTaskWithURL, (IMP)repl_dataTaskURL, g_urlCls, g_urlOrig, &g_urlCount);
         hook_dylib(c, sel_registerName("dataTaskWithRequest:delegate:"), (IMP)repl_req_delegate, g_reqDelCls, g_reqDelOrig, &g_reqDelCount);
         hook_dylib(c, sel_registerName("dataTaskWithURL:delegate:"), (IMP)repl_url_delegate, g_urlDelCls, g_urlDelOrig, &g_urlDelCount);
+    }
+    {
+        SEL reqSel = s_dataTaskWithRequest;
+        SEL urlSel = s_dataTaskWithURL;
+        SEL reqDelSel = sel_registerName("dataTaskWithRequest:delegate:");
+        SEL urlDelSel = sel_registerName("dataTaskWithURL:delegate:");
+        SEL reqPlainSel = sel_registerName("dataTaskWithRequest:");
+        hook_selector_all_classes(reqSel, (IMP)repl_dataTaskReq, g_reqCls, g_reqOrig, &g_reqCount);
+        hook_selector_all_classes(urlSel, (IMP)repl_dataTaskURL, g_urlCls, g_urlOrig, &g_urlCount);
+        hook_selector_all_classes(reqDelSel, (IMP)repl_req_delegate, g_reqDelCls, g_reqDelOrig, &g_reqDelCount);
+        hook_selector_all_classes(urlDelSel, (IMP)repl_url_delegate, g_urlDelCls, g_urlDelOrig, &g_urlDelCount);
+        hook_selector_all_classes(reqPlainSel, (IMP)repl_req_plain, g_reqPlainCls, g_reqPlainOrig, &g_reqPlainCount);
     }
     plog("hooked NSURLSession paths");
     install_ui_probes();
@@ -712,6 +793,6 @@ __attribute__((constructor)) static void paidroom_init(void) {
         if (pthread_create(&th, 0, keepalive_thread, 0) != 0)
             plog("pthread_create failed");
     }
-    plog("v7 ready");
+    plog("v8 spy-only ready");
     objc_autoreleasePoolPop(pool);
 }
