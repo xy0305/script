@@ -71,7 +71,7 @@ static SEL s_isKindOfClass, s_mutableCopy, s_allKeys, s_count, s_objectAtIndex, 
            s_stringWithUTF8String, s_numberWithBool, s_numberWithInt, s_numberWithLongLong,
            s_boolValue, s_replaceObjectAtIndex, s_JSONObjectWithData, s_dataWithJSONObject,
            s_dataTaskWithRequest, s_dataTaskWithURL, s_URL, s_absoluteString, s_init,
-           s_HTTPMethod, s_HTTPBody, s_allHTTPHeaderFields, s_description, s_intValue;
+           s_HTTPMethod, s_HTTPBody, s_allHTTPHeaderFields, s_description, s_intValue, s_dictionary;
 
 static id g_key_allowed, g_key_empty;
 
@@ -410,6 +410,41 @@ static id PatchJSONData(id data, int force) {
     return out;
 }
 
+static int g_paywallAttempt = 0;
+
+static id make_candidate_data(int idx) {
+    int m = idx % 6;
+    if (m == 0) return num_bool(1);
+    if (m == 1) return num_int(1);
+    if (m == 2) {
+        Class md = (Class)objc_getClass("NSMutableDictionary");
+        if (!md) return 0;
+        return ((id(*)(id, SEL))objc_msgSend)((id)md, s_dictionary);
+    }
+    if (m == 3) {
+        Class md = (Class)objc_getClass("NSMutableDictionary");
+        if (!md) return 0;
+        id d = ((id(*)(id, SEL))objc_msgSend)((id)md, s_dictionary);
+        if (!d) return 0;
+        id kb;
+        #define PUT_BOOL(K, V) do { kb = nsstr(K); if (kb) ((void(*)(id,SEL,id,id))objc_msgSend)(d, s_setObjectForKey, num_bool(V), kb); } while (0)
+        #define PUT_INT(K, V) do { kb = nsstr(K); if (kb) ((void(*)(id,SEL,id,id))objc_msgSend)(d, s_setObjectForKey, num_ll(V), kb); } while (0)
+        PUT_BOOL("enough", 1); PUT_BOOL("is_enough", 1); PUT_BOOL("result", 1);
+        PUT_BOOL("success", 1); PUT_BOOL("allowed", 1); PUT_BOOL("allow", 1);
+        PUT_BOOL("can_watch", 1); PUT_BOOL("can_play", 1); PUT_BOOL("is_free", 1);
+        PUT_BOOL("free", 1); PUT_BOOL("pass", 1); PUT_INT("status", 1);
+        PUT_INT("money", 999999); PUT_INT("coinbalance", 999999); PUT_INT("coin_balance", 999999);
+        PUT_INT("balance", 999999); PUT_INT("pointbalance", 999999); PUT_INT("point", 999999);
+        PUT_INT("point_balance", 999999); PUT_INT("coins", 999999);
+        PUT_INT("need_money", 0); PUT_INT("need_coin", 0);
+        #undef PUT_BOOL
+        #undef PUT_INT
+        return d;
+    }
+    if (m == 4) return nsstr("1");
+    return num_bool(1);
+}
+
 static id patch_paywall_obj(id obj) {
     if (!obj || !is_kind(obj, g_NSDictionary)) return 0;
     id k_code = nsstr("code");
@@ -427,7 +462,20 @@ static id patch_paywall_obj(id obj) {
     if (!hit) return 0;
     id mut = CALL0(obj, s_mutableCopy);
     if (!mut) return 0;
-    ((void(*)(id, SEL, id, id))objc_msgSend)(mut, s_setObjectForKey, num_int(0), k_code);
+    int idx = g_paywallAttempt++;
+    id k_ok = nsstr("操作成功");
+    id k_ec = nsstr("error_code");
+    id k_data = nsstr("data");
+    if (k_code) ((void(*)(id, SEL, id, id))objc_msgSend)(mut, s_setObjectForKey, num_int(0), k_code);
+    if (k_ec) ((void(*)(id, SEL, id, id))objc_msgSend)(mut, s_setObjectForKey, num_int(0), k_ec);
+    if (k_msg && k_ok) ((void(*)(id, SEL, id, id))objc_msgSend)(mut, s_setObjectForKey, k_ok, k_msg);
+    if (k_data) {
+        id cand = make_candidate_data(idx);
+        if (cand) ((void(*)(id, SEL, id, id))objc_msgSend)(mut, s_setObjectForKey, cand, k_data);
+    }
+    char tag[64];
+    snprintf(tag, sizeof(tag), "candidate=%d (mod %d)", idx, idx % 6);
+    spy_send("paywall-candidate", tag);
     return mut;
 }
 
@@ -467,8 +515,8 @@ static id repl_jsonObject(id self, SEL _cmd, id data, NSUInteger opts, void *err
 typedef id (*DataTaskReqFn)(id, SEL, id, CompletionBlock);
 typedef id (*DataTaskURLFn)(id, SEL, id, CompletionBlock);
 
-static Class g_reqCls[8]; static IMP g_reqOrig[8]; static int g_reqCount;
-static Class g_urlCls[8]; static IMP g_urlOrig[8]; static int g_urlCount;
+static Class g_reqCls[16]; static IMP g_reqOrig[16]; static int g_reqCount;
+static Class g_urlCls[16]; static IMP g_urlOrig[16]; static int g_urlCount;
 
 static IMP find_orig(Class c, Class *cls, IMP *imp, int n) {
     for (Class k = c; k; k = class_getSuperclass(k)) {
@@ -533,8 +581,8 @@ static id repl_dataTaskURL(id self, SEL _cmd, id url, CompletionBlock completion
 
 typedef id (*DataTaskReqDelFn)(id, SEL, id, id);
 typedef id (*DataTaskURLDelFn)(id, SEL, id, id);
-static Class g_reqDelCls[8]; static IMP g_reqDelOrig[8]; static int g_reqDelCount;
-static Class g_urlDelCls[8]; static IMP g_urlDelOrig[8]; static int g_urlDelCount;
+static Class g_reqDelCls[16]; static IMP g_reqDelOrig[16]; static int g_reqDelCount;
+static Class g_urlDelCls[16]; static IMP g_urlDelOrig[16]; static int g_urlDelCount;
 
 static id repl_req_delegate(id self, SEL _cmd, id req, id delegate) {
     IMP oi = find_orig(object_getClass(self), g_reqDelCls, g_reqDelOrig, g_reqDelCount);
@@ -599,11 +647,11 @@ static void install_ui_probes(void) {
     probe_ui(VC, "showRefillForTicket:", (IMP)w_vc_refill_ticket, (IMP *)&o_vc_refill_ticket);
     probe_ui(PWD, "checkPasswordAction:", (IMP)w_pwd_check, (IMP *)&o_pwd_check);
     probe_ui(PWD, "closeView:", (IMP)w_pwd_close, (IMP *)&o_pwd_close);
-    spy_send("boot", "v9 ui probes installed");
+    spy_send("boot", "v10 ui probes installed");
 }
 
 typedef id (*DataTaskReqPlainFn)(id, SEL, id);
-static Class g_reqPlainCls[8]; static IMP g_reqPlainOrig[8]; static int g_reqPlainCount;
+static Class g_reqPlainCls[16]; static IMP g_reqPlainOrig[16]; static int g_reqPlainCount;
 
 static id repl_req_plain(id self, SEL _cmd, id req) {
     IMP oi = find_orig(object_getClass(self), g_reqPlainCls, g_reqPlainOrig, g_reqPlainCount);
@@ -613,7 +661,7 @@ static id repl_req_plain(id self, SEL _cmd, id req) {
 }
 
 static void hook_selector_all_classes(SEL sel, IMP repl, Class *arrCls, IMP *arrOrig, int *count) {
-    if (!sel || !repl || *count >= 8) return;
+    if (!sel || !repl || *count >= 16) return;
     int n = objc_getClassList(NULL, 0);
     if (n <= 0 || n > 60000) return;
     Class *buf = (Class *)malloc(sizeof(Class) * (unsigned long)n);
@@ -638,7 +686,7 @@ static void hook_selector_all_classes(SEL sel, IMP repl, Class *arrCls, IMP *arr
 }
 
 static void hook_dylib(Class cls, SEL sel, IMP repl, Class *arrCls, IMP *arrOrig, int *count) {
-    if (!cls || !repl || *count >= 8) return;
+    if (!cls || !repl || *count >= 16) return;
     void *m = class_getInstanceMethod(cls, sel);
     if (!m) return;
     IMP imp = method_getImplementation(m);
@@ -716,11 +764,28 @@ static void keepalive_tick(void) {
     }
 }
 
+static void rehook_sessions(void) {
+    SEL reqSel = s_dataTaskWithRequest;
+    SEL urlSel = s_dataTaskWithURL;
+    SEL reqDelSel = sel_registerName("dataTaskWithRequest:delegate:");
+    SEL urlDelSel = sel_registerName("dataTaskWithURL:delegate:");
+    SEL reqPlainSel = sel_registerName("dataTaskWithRequest:");
+    hook_selector_all_classes(reqSel, (IMP)repl_dataTaskReq, g_reqCls, g_reqOrig, &g_reqCount);
+    hook_selector_all_classes(urlSel, (IMP)repl_dataTaskURL, g_urlCls, g_urlOrig, &g_urlCount);
+    hook_selector_all_classes(reqDelSel, (IMP)repl_req_delegate, g_reqDelCls, g_reqDelOrig, &g_reqDelCount);
+    hook_selector_all_classes(urlDelSel, (IMP)repl_url_delegate, g_urlDelCls, g_urlDelOrig, &g_urlDelCount);
+    hook_selector_all_classes(reqPlainSel, (IMP)repl_req_plain, g_reqPlainCls, g_reqPlainOrig, &g_reqPlainCount);
+}
+
+static void hook_selector_all_classes(SEL sel, IMP repl, Class *arrCls, IMP *arrOrig, int *count);
 static void *keepalive_thread(void *arg) {
     (void)arg;
     usleep(50000);
+    int ticks = 0;
     for (;;) {
         keepalive_tick();
+        if (ticks == 0 || (ticks < 1600 && (ticks % 40) == 0)) rehook_sessions();
+        ticks++;
         usleep(25000);
     }
     return 0;
@@ -764,6 +829,7 @@ static void init_globals(void) {
     s_allHTTPHeaderFields = sel_registerName("allHTTPHeaderFields");
     s_description = sel_registerName("description");
     s_intValue = sel_registerName("intValue");
+    s_dictionary = sel_registerName("dictionary");
 
     id ka = nsstr("allowed");
     id ke = nsstr("");
@@ -783,7 +849,7 @@ __attribute__((constructor)) static void paidroom_init(void) {
         if (m) {
             g_orig_json_imp = (JSONParseFn)method_getImplementation(m);
             method_setImplementation(m, (IMP)repl_jsonObject);
-            plog("v9 paywall-patch + spy hooked JSONSerialization");
+            plog("v10 rotating-candidate paywall + spy hooked JSONSerialization");
         }
     }
 
@@ -835,6 +901,6 @@ __attribute__((constructor)) static void paidroom_init(void) {
         if (pthread_create(&th, 0, keepalive_thread, 0) != 0)
             plog("pthread_create failed");
     }
-    plog("v9 ready");
+    plog("v10 ready");
     objc_autoreleasePoolPop(pool);
 }
