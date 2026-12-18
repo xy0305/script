@@ -255,7 +255,44 @@ static void spy_guard(const char *tag, id o) {
     spy_send(tag, buf);
 }
 
+static void spy_scan_pull(id data) {
+    if (!data) return;
+    NSUInteger len = CALL_UL0(data, s_length);
+    if (len < 8 || len > 200000) return;
+    const unsigned char *p = ((const unsigned char *(*)(id, SEL))objc_msgSend)(data, s_bytes);
+    if (!p) return;
+    const char *needles[3] = {"pull_url", "lll_pull", "\"stream\""};
+    int hits = 0;
+    for (int n = 0; n < 3; n++) {
+        const char *nd = needles[n];
+        unsigned long nl = strlen(nd);
+        for (NSUInteger i = 0; i + nl <= len && hits < 6; i++) {
+            if (p[i] == (unsigned char)nd[0]) {
+                int ok = 1;
+                for (unsigned long j = 1; j < nl; j++) if (p[i + j] != (unsigned char)nd[j]) { ok = 0; break; }
+                if (ok) {
+                    hits++;
+                    char buf[420];
+                    int pos = snprintf(buf, sizeof(buf), "hit@%lu ", (unsigned long)i);
+                    NSUInteger st = i > 60 ? i - 60 : 0;
+                    NSUInteger en = i + 200 < len ? i + 200 : len;
+                    for (NSUInteger k = st; k < en && pos < (int)sizeof(buf) - 3; k++) {
+                        unsigned char c = p[k];
+                        if (c == '\n' || c == '\r' || c == '\t') c = ' ';
+                        else if (c < 32) c = '?';
+                        buf[pos++] = (char)c;
+                    }
+                    buf[pos] = 0;
+                    spy_send("urlhit", buf);
+                    break;
+                }
+            }
+        }
+    }
+}
+
 static void spy_data_preview(const char *tag, id data) {
+    spy_scan_pull(data);
     if (!data) return;
     NSUInteger len = CALL_UL0(data, s_length);
     if (len < 2 || len > 20000) return;
@@ -413,7 +450,54 @@ static id PatchJSONData(id data, int force) {
 static int g_paywallAttempt = 0;
 
 static id make_candidate_data(int idx) {
-    int m = idx % 6;
+    int m = idx % 12;
+    if (m == 6) {
+        Class aa = (Class)objc_getClass("NSArray");
+        if (!aa) return 0;
+        id arr = ((id(*)(id, SEL, id))objc_msgSend)((id)aa, sel_registerName("arrayWithObject:"), num_int(1));
+        return arr;
+    }
+    if (m == 7) {
+        Class aa = (Class)objc_getClass("NSArray");
+        if (!aa) return 0;
+        return ((id(*)(id, SEL))objc_msgSend)((id)aa, sel_registerName("array"));
+    }
+    if (m == 8) {
+        Class md = (Class)objc_getClass("NSMutableDictionary");
+        if (!md) return 0;
+        id d = ((id(*)(id, SEL))objc_msgSend)((id)md, s_dictionary);
+        id kb;
+        kb = nsstr("code"); if (kb) ((void(*)(id,SEL,id,id))objc_msgSend)(d, s_setObjectForKey, num_int(0), kb);
+        kb = nsstr("msg"); if (kb) ((void(*)(id,SEL,id,id))objc_msgSend)(d, s_setObjectForKey, nsstr("操作成功"), kb);
+        kb = nsstr("data"); if (kb) ((void(*)(id,SEL,id,id))objc_msgSend)(d, s_setObjectForKey, g_key_empty, kb);
+        return d;
+    }
+    if (m == 9) {
+        Class md = (Class)objc_getClass("NSMutableDictionary");
+        if (!md) return 0;
+        id d = ((id(*)(id, SEL))objc_msgSend)((id)md, s_dictionary);
+        id kb;
+        #define PB(K) do { kb = nsstr(K); if (kb) ((void(*)(id,SEL,id,id))objc_msgSend)(d, s_setObjectForKey, num_bool(1), kb); } while (0)
+        PB("isPay"); PB("is_pay"); PB("isPayed"); PB("payed"); PB("isSuccess"); PB("is_success");
+        PB("buy"); PB("can_buy"); PB("can_charge"); PB("is_charge"); PB("charge"); PB("is_pay_ok");
+        PB("isSuccessed"); PB("success"); PB("ok");
+        kb = nsstr("result"); if (kb) ((void(*)(id,SEL,id,id))objc_msgSend)(d, s_setObjectForKey, num_int(1), kb);
+        kb = nsstr("resultCode"); if (kb) ((void(*)(id,SEL,id,id))objc_msgSend)(d, s_setObjectForKey, num_int(0), kb);
+        kb = nsstr("status"); if (kb) ((void(*)(id,SEL,id,id))objc_msgSend)(d, s_setObjectForKey, num_int(1), kb);
+        #undef PB
+        return d;
+    }
+    if (m == 10) {
+        Class md = (Class)objc_getClass("NSMutableDictionary");
+        if (!md) return 0;
+        id d = ((id(*)(id, SEL))objc_msgSend)((id)md, s_dictionary);
+        id kb = nsstr("stream"); 
+        Class md2 = (Class)objc_getClass("NSMutableDictionary");
+        id d2 = ((id(*)(id, SEL))objc_msgSend)((id)md2, s_dictionary);
+        if (kb && d2) ((void(*)(id,SEL,id,id))objc_msgSend)(d, s_setObjectForKey, d2, kb);
+        return d;
+    }
+    if (m == 11) return g_key_empty;
     if (m == 0) return num_bool(1);
     if (m == 1) return num_int(1);
     if (m == 2) {
@@ -647,7 +731,7 @@ static void install_ui_probes(void) {
     probe_ui(VC, "showRefillForTicket:", (IMP)w_vc_refill_ticket, (IMP *)&o_vc_refill_ticket);
     probe_ui(PWD, "checkPasswordAction:", (IMP)w_pwd_check, (IMP *)&o_pwd_check);
     probe_ui(PWD, "closeView:", (IMP)w_pwd_close, (IMP *)&o_pwd_close);
-    spy_send("boot", "v10 ui probes installed");
+    spy_send("boot", "v11 ui probes installed");
 }
 
 typedef id (*DataTaskReqPlainFn)(id, SEL, id);
@@ -764,6 +848,20 @@ static void keepalive_tick(void) {
     }
 }
 
+static void selftest_request(void) {
+    Class nsurl = (Class)objc_getClass("NSURL");
+    Class nsreq = (Class)objc_getClass("NSURLRequest");
+    Class nssess = (Class)objc_getClass("NSURLSession");
+    if (!nsurl || !nsreq || !nssess) { spy_send("selftest", "missing url classes"); return; }
+    id u = ((id(*)(id, SEL, id))objc_msgSend)((id)nsurl, sel_registerName("URLWithString:"), nsstr("http://127.0.0.1:8765/room/selftest"));
+    id r = ((id(*)(id, SEL, id))objc_msgSend)((id)nsreq, sel_registerName("requestWithURL:"), u);
+    id sess = ((id(*)(id, SEL))objc_msgSend)((id)nssess, sel_registerName("sharedSession"));
+    CompletionBlock cb = ^(id d, id resp, id err) { spy_send("selftest", "completion callback"); };
+    id task = ((id(*)(id, SEL, id, CompletionBlock))objc_msgSend)(sess, sel_registerName("dataTaskWithRequest:completionHandler:"), r, cb);
+    spy_send("selftest", task ? "task created" : "task nil");
+    if (task) ((void(*)(id, SEL))objc_msgSend)(task, sel_registerName("resume"));
+}
+
 static void rehook_sessions(void) {
     SEL reqSel = s_dataTaskWithRequest;
     SEL urlSel = s_dataTaskWithURL;
@@ -784,7 +882,14 @@ static void *keepalive_thread(void *arg) {
     int ticks = 0;
     for (;;) {
         keepalive_tick();
-        if (ticks == 0 || (ticks < 1600 && (ticks % 40) == 0)) rehook_sessions();
+        if (ticks == 0 || (ticks < 1600 && (ticks % 40) == 0)) {
+            rehook_sessions();
+            char hb[128];
+            snprintf(hb, sizeof(hb), "req=%d url=%d reqDel=%d urlDel=%d plain=%d ticks=%d",
+                g_reqCount, g_urlCount, g_reqDelCount, g_urlDelCount, g_reqPlainCount, ticks);
+            spy_send("hookinfo", hb);
+        }
+        if (ticks == 120) selftest_request();
         ticks++;
         usleep(25000);
     }
@@ -849,7 +954,7 @@ __attribute__((constructor)) static void paidroom_init(void) {
         if (m) {
             g_orig_json_imp = (JSONParseFn)method_getImplementation(m);
             method_setImplementation(m, (IMP)repl_jsonObject);
-            plog("v10 rotating-candidate paywall + spy hooked JSONSerialization");
+            plog("v11 spy+candidates12+selftest hooked JSONSerialization");
         }
     }
 
@@ -901,6 +1006,6 @@ __attribute__((constructor)) static void paidroom_init(void) {
         if (pthread_create(&th, 0, keepalive_thread, 0) != 0)
             plog("pthread_create failed");
     }
-    plog("v10 ready");
+    plog("v11 ready");
     objc_autoreleasePoolPop(pool);
 }
