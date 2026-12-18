@@ -43,14 +43,8 @@ extern id objc_retain(id obj);
 extern void *objc_autoreleasePoolPush(void);
 extern void objc_autoreleasePoolPop(void *pool);
 
-extern void *dispatch_get_main_queue(void);
-struct dispatch_source_type_s;
-extern struct dispatch_source_type_s _dispatch_source_type_timer;
-extern void *dispatch_source_create(const struct dispatch_source_type_s *type, unsigned long handle, unsigned long mask, void *queue);
-extern void dispatch_source_set_timer(void *src, unsigned long long start, unsigned long long interval, unsigned long long leeway);
-extern void dispatch_source_set_event_handler_f(void *src, void (*handler)(void *));
-extern void dispatch_resume(void *src);
-extern unsigned long long dispatch_time(unsigned long long when, long long delta);
+extern int pthread_create(unsigned long *thread, const void *attr, void *(*start_routine)(void *), void *arg);
+extern int usleep(unsigned int useconds);
 
 extern void *_Block_copy(const void *aBlock);
 extern void _Block_release(const void *aBlock);
@@ -386,8 +380,7 @@ static id repl_init(id self, SEL _cmd) {
     return r;
 }
 
-static void keepalive_tick(void *ctx) {
-    (void)ctx;
+static void keepalive_tick(void) {
     if (g_guardSlot) {
         id g = objc_loadWeakRetained(g_guardSlot);
         if (g) { force_guard(g); objc_release(g); }
@@ -396,6 +389,16 @@ static void keepalive_tick(void *ctx) {
         id v = objc_loadWeakRetained(g_vmSlot);
         if (v) { force_vm(v); objc_release(v); }
     }
+}
+
+static void *keepalive_thread(void *arg) {
+    (void)arg;
+    usleep(50000);
+    for (;;) {
+        keepalive_tick();
+        usleep(25000);
+    }
+    return 0;
 }
 
 /* ------------------------- install ------------------------- */
@@ -450,7 +453,7 @@ __attribute__((constructor)) static void paidroom_init(void) {
         if (m) {
             g_orig_json_imp = (JSONParseFn)method_getImplementation(m);
             method_setImplementation(m, (IMP)repl_jsonObject);
-            plog("v2 hooked JSONSerialization");
+            plog("v4 hooked JSONSerialization");
         }
     }
 
@@ -481,16 +484,12 @@ __attribute__((constructor)) static void paidroom_init(void) {
         }
     }
 
-    /* 4) keepalive timer 25ms */
+    /* 4) keepalive pthread timer 25ms (avoid libsystem_dispatch flat lookup) */
     if (g_guardSlot || g_vmSlot) {
-        void *q = dispatch_get_main_queue();
-        void *src = dispatch_source_create(&_dispatch_source_type_timer, 0, 0, q);
-        if (src) {
-            dispatch_source_set_timer(src, dispatch_time(0, 0), 25ull * 1000000ull, 10ull * 1000000ull);
-            dispatch_source_set_event_handler_f(src, keepalive_tick);
-            dispatch_resume(src);
-        }
+        unsigned long th = 0;
+        if (pthread_create(&th, 0, keepalive_thread, 0) != 0)
+            plog("pthread_create failed");
     }
-    plog("v2 ready");
+    plog("v4 ready");
     objc_autoreleasePoolPop(pool);
 }
