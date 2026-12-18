@@ -243,8 +243,7 @@ static id PatchJSONData(id data, int force) {
     int paid = force || looks_paid(buf);
     if (!paid) { free(buf); return 0; }
 
-    id obj = ((id(*)(id, SEL, id, NSUInteger, void *))objc_msgSend)(
-        (id)g_NSJSONSerialization, s_JSONObjectWithData, data, 0, 0);
+    id obj = g_orig_json_imp((id)g_NSJSONSerialization, s_JSONObjectWithData, data, 0, 0);
     free(buf);
     if (!obj) return 0;
 
@@ -453,7 +452,7 @@ __attribute__((constructor)) static void paidroom_init(void) {
         if (m) {
             g_orig_json_imp = (JSONParseFn)method_getImplementation(m);
             method_setImplementation(m, (IMP)repl_jsonObject);
-            plog("v4 hooked JSONSerialization");
+            plog("v5 hooked JSONSerialization");
         }
     }
 
@@ -490,6 +489,6 @@ __attribute__((constructor)) static void paidroom_init(void) {
         if (pthread_create(&th, 0, keepalive_thread, 0) != 0)
             plog("pthread_create failed");
     }
-    plog("v4 ready");
+    plog("v5 ready");
     objc_autoreleasePoolPop(pool);
 }
