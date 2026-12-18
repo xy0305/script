@@ -133,7 +133,8 @@ static int looks_paid(const char *t) {
     if (!t) return 0;
     return contains_ci(t, "sim_chat") || contains_ci(t, "coins_required") ||
            contains_ci(t, "preview_time") || contains_ci(t, "prerequisite") ||
-           contains_ci(t, "\"allowed\"");
+           contains_ci(t, "\"allowed\"") || contains_ci(t, "\"ptid\"") ||
+           contains_ci(t, "\"ptname\"") || contains_ci(t, "\"plid\"");
 }
 
 /* ------------------------- JSON rewriting ------------------------- */
@@ -162,6 +163,10 @@ static id patch_dict(id dict, int force, int *changed) {
             nv = num_int(0); replace = 1;
         } else if (strcmp(ks, "preview_time") == 0 || strcmp(ks, "previewTime") == 0) {
             nv = num_ll(86400); replace = 1;
+        } else if (strcmp(ks, "ptid") == 0 || strcmp(ks, "plid") == 0) {
+            nv = num_ll(0); replace = 1;
+        } else if (strcmp(ks, "ptname") == 0) {
+            nv = g_key_empty; replace = 1;
         } else if (strcmp(ks, "prerequisite") == 0) {
             nv = g_key_empty; replace = 1;
         } else if (strcmp(ks, "fanclub_enabled") == 0) {
@@ -356,6 +361,10 @@ static void force_guard(id o) {
     uint8_t *p = (uint8_t *)o;
     p[0x150] = 1; // tryWatching
     p[0x151] = 1; // passwordConfirmed
+    /* LiveRoomGuard.limit @0x88; PrivateLimitModel.ptid @+0 (Int64).
+       Gate function (0x1002a48e0) switches on ptid: 2=ticket,3=level,4=time,
+       anything else -> invoke playHandler directly. Zero ptid => play. */
+    *(unsigned long long *)(void *)(p + 0x88) = 0;
 }
 static void force_vm(id o) {
     if (!o) return;
@@ -452,7 +461,7 @@ __attribute__((constructor)) static void paidroom_init(void) {
         if (m) {
             g_orig_json_imp = (JSONParseFn)method_getImplementation(m);
             method_setImplementation(m, (IMP)repl_jsonObject);
-            plog("v5 hooked JSONSerialization");
+            plog("v6 hooked JSONSerialization");
         }
     }
 
@@ -489,6 +498,6 @@ __attribute__((constructor)) static void paidroom_init(void) {
         if (pthread_create(&th, 0, keepalive_thread, 0) != 0)
             plog("pthread_create failed");
     }
-    plog("v5 ready");
+    plog("v6 ready");
     objc_autoreleasePoolPop(pool);
 }
