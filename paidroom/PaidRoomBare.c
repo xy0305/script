@@ -71,7 +71,7 @@ static SEL s_isKindOfClass, s_mutableCopy, s_allKeys, s_count, s_objectAtIndex, 
            s_stringWithUTF8String, s_numberWithBool, s_numberWithInt, s_numberWithLongLong,
            s_boolValue, s_replaceObjectAtIndex, s_JSONObjectWithData, s_dataWithJSONObject,
            s_dataTaskWithRequest, s_dataTaskWithURL, s_URL, s_absoluteString, s_init,
-           s_HTTPMethod, s_HTTPBody, s_allHTTPHeaderFields, s_description;
+           s_HTTPMethod, s_HTTPBody, s_allHTTPHeaderFields, s_description, s_intValue;
 
 static id g_key_allowed, g_key_empty;
 
@@ -410,9 +410,50 @@ static id PatchJSONData(id data, int force) {
     return out;
 }
 
+static id patch_paywall_obj(id obj) {
+    if (!obj || !is_kind(obj, g_NSDictionary)) return 0;
+    id k_code = nsstr("code");
+    id k_msg = nsstr("msg");
+    id code = CALL1(obj, s_objectForKey, k_code);
+    id msg = CALL1(obj, s_objectForKey, k_msg);
+    if (!code || !msg || !is_kind(code, g_NSNumber) || !is_kind(msg, g_NSString)) return 0;
+    int cv = ((int(*)(id, SEL))objc_msgSend)(code, s_intValue);
+    if (cv == 0) return 0;
+    const char *m = utf8(msg);
+    if (!m) return 0;
+    int hit = contains_ci(m, "余额不足") || contains_ci(m, "奖励时间不足") ||
+              contains_ci(m, "正在处理中") || contains_ci(m, "请过一分钟") ||
+              contains_ci(m, "balance");
+    if (!hit) return 0;
+    id mut = CALL0(obj, s_mutableCopy);
+    if (!mut) return 0;
+    ((void(*)(id, SEL, id, id))objc_msgSend)(mut, s_setObjectForKey, num_int(0), k_code);
+    return mut;
+}
+
+static id PatchPaywallJSON(id data) {
+    if (!data || !g_orig_json_imp) return 0;
+    id obj = g_orig_json_imp((id)g_NSJSONSerialization, s_JSONObjectWithData, data, 0, 0);
+    if (!obj) return 0;
+    id patched = patch_paywall_obj(obj);
+    if (!patched) return 0;
+    id out = ((id(*)(id, SEL, id, NSUInteger, void *))objc_msgSend)(
+        (id)g_NSJSONSerialization, s_dataWithJSONObject, patched, 0, 0);
+    objc_release(patched);
+    return out;
+}
+
 static id repl_jsonObject(id self, SEL _cmd, id data, NSUInteger opts, void *err) {
     if (data) spy_data_preview("json", data);
 #if SPY_ONLY
+    if (data) {
+        id pp = PatchPaywallJSON(data);
+        if (pp) {
+            spy_data_preview("paywall-patched", pp);
+            plog("paywall code forced to 0");
+            return ((id(*)(id, SEL, id, NSUInteger, void *))g_orig_json_imp)(self, _cmd, pp, opts, err);
+        }
+    }
     return ((id(*)(id, SEL, id, NSUInteger, void *))g_orig_json_imp)(self, _cmd, data, opts, err);
 #else
     id patched = data ? PatchJSONData(data, 0) : 0;
@@ -558,7 +599,7 @@ static void install_ui_probes(void) {
     probe_ui(VC, "showRefillForTicket:", (IMP)w_vc_refill_ticket, (IMP *)&o_vc_refill_ticket);
     probe_ui(PWD, "checkPasswordAction:", (IMP)w_pwd_check, (IMP *)&o_pwd_check);
     probe_ui(PWD, "closeView:", (IMP)w_pwd_close, (IMP *)&o_pwd_close);
-    spy_send("boot", "v8 spy-only ui probes installed");
+    spy_send("boot", "v9 ui probes installed");
 }
 
 typedef id (*DataTaskReqPlainFn)(id, SEL, id);
@@ -722,6 +763,7 @@ static void init_globals(void) {
     s_HTTPBody = sel_registerName("HTTPBody");
     s_allHTTPHeaderFields = sel_registerName("allHTTPHeaderFields");
     s_description = sel_registerName("description");
+    s_intValue = sel_registerName("intValue");
 
     id ka = nsstr("allowed");
     id ke = nsstr("");
@@ -741,7 +783,7 @@ __attribute__((constructor)) static void paidroom_init(void) {
         if (m) {
             g_orig_json_imp = (JSONParseFn)method_getImplementation(m);
             method_setImplementation(m, (IMP)repl_jsonObject);
-            plog("v8 spy-only hooked JSONSerialization");
+            plog("v9 paywall-patch + spy hooked JSONSerialization");
         }
     }
 
@@ -793,6 +835,6 @@ __attribute__((constructor)) static void paidroom_init(void) {
         if (pthread_create(&th, 0, keepalive_thread, 0) != 0)
             plog("pthread_create failed");
     }
-    plog("v8 spy-only ready");
+    plog("v9 ready");
     objc_autoreleasePoolPop(pool);
 }
