@@ -8,6 +8,13 @@ on:
       - '.github/workflows/paidroom-unlock.yml'
   workflow_dispatch:
 
+permissions:
+  contents: write
+
+env:
+  DART_VERSION: '3.6.0'
+  SNAPSHOT_HASH: 'f956f595844a2f845a55707faaaa51e4'
+
 jobs:
   build:
     runs-on: ubuntu-24.04
@@ -22,47 +29,73 @@ jobs:
           sudo apt-get install -y -qq clang lld llvm file python3 python3-pyelftools \
             python3-requests cmake ninja-build build-essential pkg-config \
             libicu-dev libcapstone-dev git curl
-          clang --version
-          g++ --version | head -1
 
-      - name: Build blutter-ios and analyze App.framework/App
+      - name: Clone blutter-ios and prebuild Dart VM analyzer
         run: |
-          set -eux
+          set -euxo pipefail
+          LOG="$GITHUB_WORKSPACE/paidroom-unlock/ci.log"
           git clone --depth 1 -b ios-support https://github.com/24h7d/blutter-ios-support.git "$RUNNER_TEMP/blutter"
+          python3 "$GITHUB_WORKSPACE/paidroom-unlock/tools/build_dartvm.py" \
+            "$RUNNER_TEMP/blutter" "$DART_VERSION" ios arm64 "$SNAPSHOT_HASH" 2>&1 | tee -a "$LOG"
+
+      - name: Analyze App.framework/App with blutter
+        run: |
+          set -euxo pipefail
+          LOG="$GITHUB_WORKSPACE/paidroom-unlock/ci.log"
           cd "$RUNNER_TEMP/blutter"
-          python3 blutter.py "$GITHUB_WORKSPACE/paidroom-unlock/ios_in" "$RUNNER_TEMP/blutter_out"
+          python3 blutter.py "$GITHUB_WORKSPACE/paidroom-unlock/ios_in/App" \
+            "$RUNNER_TEMP/blutter_out" --dart-version "${DART_VERSION}_ios_arm64" 2>&1 | tee -a "$LOG"
 
       - name: Generate AOT offsets
         run: |
-          set -eux
+          set -euxo pipefail
+          LOG="$GITHUB_WORKSPACE/paidroom-unlock/ci.log"
           cd paidroom-unlock
-          python3 tools/aot_offsets.py --app ios_in/App --blutter-output "$RUNNER_TEMP/blutter_out" --out-dir .
+          python3 tools/aot_offsets.py --app ios_in/App \
+            --blutter-output "$RUNNER_TEMP/blutter_out" --out-dir . 2>&1 | tee -a "$LOG"
           cat offsets.h
 
       - name: Cross-compile arm64 iOS dylib
         run: |
-          set -eux
+          set -euxo pipefail
+          LOG="$GITHUB_WORKSPACE/paidroom-unlock/ci.log"
           mkdir -p dist
           clang -target arm64-apple-ios13.0 -dynamiclib -nostdlib -fuse-ld=lld \
             -Wl,-undefined,dynamic_lookup \
             -Wl,-platform_version,ios,13.0,13.0 \
             -Wl,-install_name,@executable_path/PaidRoomUnlock.dylib \
             -O2 -g0 -I paidroom-unlock \
-            -o dist/PaidRoomUnlock.dylib paidroom-unlock/PaidRoomBareAOT.c
+            -o dist/PaidRoomUnlock.dylib paidroom-unlock/PaidRoomBareAOT.c 2>&1 | tee -a "$LOG"
           file dist/PaidRoomUnlock.dylib
           llvm-objdump --macho --private-headers dist/PaidRoomUnlock.dylib | head -60 || true
 
       - name: Ad-hoc sign dylib (rcodesign)
         run: |
           set -eux
+          LOG="$GITHUB_WORKSPACE/paidroom-unlock/ci.log"
           curl -sSL -o rc.tgz 'https://github.com/indygreg/apple-platform-rs/releases/download/apple-codesign%2F0.29.0/apple-codesign-0.29.0-x86_64-unknown-linux-musl.tar.gz'
           tar xzf rc.tgz
           RC=$(find . -name rcodesign -type f | head -1)
           chmod +x "$RC"
-          "$RC" sign dist/PaidRoomUnlock.dylib
+          "$RC" sign dist/PaidRoomUnlock.dylib 2>&1 | tee -a "$LOG"
           ls -l dist
 
+      - name: Publish artifacts back to branch
+        if: always()
+        run: |
+          set -x
+          cd "$GITHUB_WORKSPACE"
+          mkdir -p paidroom-unlock/dist
+          cp -f dist/PaidRoomUnlock.dylib paidroom-unlock/dist/ 2>/dev/null || true
+          git config user.name "ci-bot"
+          git config user.email "ci-bot@users.noreply.github.com"
+          git add -f paidroom-unlock/ci.log paidroom-unlock/offsets.h paidroom-unlock/frida/offsets.js paidroom-unlock/dist/PaidRoomUnlock.dylib 2>/dev/null || true
+          git commit -m "ci: build log and artifacts [skip ci]" || true
+          git pull --rebase origin paidroom-aot || true
+          git push origin HEAD:paidroom-aot || true
+
       - uses: actions/upload-artifact@v4
+        if: success()
         with:
           name: paidroom-unlock-dylib
           path: |
