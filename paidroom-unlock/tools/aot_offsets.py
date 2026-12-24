@@ -112,20 +112,51 @@ def to_vma(token, text_addr, text_size):
     return None
 
 
+ADDR_RE = re.compile(r"addr:\s*(0x[0-9a-fA-F]+)")
+
+
 def scan_dir(root, text_addr, text_size):
-    """返回 {label: [(vma, name, file, line), ...]}"""
+    """流式扫描 blutter 的 asm 输出。
+
+    blutter 的函数头格式（DartFunction::PrintHead）：
+        bool _needPay@2133391581() {
+          // ** addr: 0x9a120, size: 0x1b0
+    因此名字与地址不在同一行：命中名字后向下看 3 行找 `addr:`。
+    同时兼容 `0x9a120  _needPay` 这种同一行格式。
+    """
     hits = {label: [] for label, _, _ in TARGETS}
     compiled = [(label, re.compile(rx), kind) for label, rx, kind in TARGETS]
+
+    def add(label, vma, name, path, text):
+        if not any(h[0] == vma for h in hits[label]):
+            hits[label].append((vma, name, path, text))
+
     for dirpath, _, files in os.walk(root):
         for fn in files:
             if not fn.lower().endswith(SUFFIXES):
                 continue
             path = os.path.join(dirpath, fn)
             try:
-                if os.path.getsize(path) > 64 * 1024 * 1024:
+                if os.path.getsize(path) > 400 * 1024 * 1024:
                     continue
+            except OSError:
+                continue
+            try:
                 with open(path, "r", errors="ignore") as f:
+                    pending = []  # [(label, name, lines_left)]
                     for line in f:
+                        if pending:
+                            still = []
+                            for label, name, left in pending:
+                                m = ADDR_RE.search(line)
+                                if m:
+                                    vma = to_vma(m.group(1), text_addr, text_size)
+                                    if vma is not None:
+                                        add(label, vma, name, path, line.strip()[:180])
+                                elif left > 1:
+                                    still.append((label, name, left - 1))
+                            pending = still
+
                         low = line.lower()
                         if not ("pay" in low or "preview" in low):
                             continue
@@ -133,24 +164,20 @@ def scan_dir(root, text_addr, text_size):
                             m = rx.search(line)
                             if not m:
                                 continue
-                            toks = list(HEX_RE.finditer(line))
-                            strong, weak = [], []
-                            for t in toks:
-                                vma = to_vma(t.group(0), text_addr, text_size)
-                                if vma is None:
-                                    continue
-                                weak.append(vma)
+                            # 1) 同一行格式：名字前紧挨着地址
+                            same = None
+                            for t in HEX_RE.finditer(line):
                                 gap = m.start() - t.end()
                                 if -1 <= gap <= 4:
-                                    strong.append(vma)
-                            pick = strong or weak
-                            if not pick:
+                                    v = to_vma(t.group(0), text_addr, text_size)
+                                    if v is not None:
+                                        same = v
+                                        break
+                            if same is not None:
+                                add(label, same, m.group(0), path, line.strip()[:180])
                                 continue
-                            # 用函数定义处（名字前紧挨着地址）优先；同行多个取第一个
-                            vma = pick[0]
-                            name = m.group(0)
-                            if not any(h[0] == vma for h in hits[label]):
-                                hits[label].append((vma, name, path, line.strip()[:160]))
+                            # 2) blutter 格式：后续行里的 addr:
+                            pending.append((label, m.group(0), 3))
             except OSError:
                 continue
     return hits
