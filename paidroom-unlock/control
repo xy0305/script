@@ -1,0 +1,9 @@
+Package: com.paidroom.unlock
+Name: PaidRoomUnlock
+Depends: mobilesubstrate, firmware (>= 13.0)
+Version: 1.0
+Architecture: iphoneos-arm64
+Description: 91直播 收费房客户端解锁 — Flutter AOT 函数补丁
+Maintainer: local
+Author: local
+Section: Tweaks

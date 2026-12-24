@@ -1,0 +1,73 @@
+name: paidroom-unlock
+
+on:
+  push:
+    branches: [paidroom-aot]
+    paths:
+      - 'paidroom-unlock/**'
+      - '.github/workflows/paidroom-unlock.yml'
+  workflow_dispatch:
+
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 180
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install build deps
+        run: |
+          set -eux
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq clang lld llvm file python3 python3-pyelftools \
+            python3-requests cmake ninja-build build-essential pkg-config \
+            libicu-dev libcapstone-dev git curl
+          clang --version
+          g++ --version | head -1
+
+      - name: Build blutter-ios and analyze App.framework/App
+        run: |
+          set -eux
+          git clone --depth 1 -b ios-support https://github.com/24h7d/blutter-ios-support.git "$RUNNER_TEMP/blutter"
+          cd "$RUNNER_TEMP/blutter"
+          python3 blutter.py "$GITHUB_WORKSPACE/paidroom-unlock/ios_in" "$RUNNER_TEMP/blutter_out"
+
+      - name: Generate AOT offsets
+        run: |
+          set -eux
+          cd paidroom-unlock
+          python3 tools/aot_offsets.py --app ios_in/App --blutter-output "$RUNNER_TEMP/blutter_out" --out-dir .
+          cat offsets.h
+
+      - name: Cross-compile arm64 iOS dylib
+        run: |
+          set -eux
+          mkdir -p dist
+          clang -target arm64-apple-ios13.0 -dynamiclib -nostdlib -fuse-ld=lld \
+            -Wl,-undefined,dynamic_lookup \
+            -Wl,-platform_version,ios,13.0,13.0 \
+            -Wl,-install_name,@executable_path/PaidRoomUnlock.dylib \
+            -O2 -g0 -I paidroom-unlock \
+            -o dist/PaidRoomUnlock.dylib paidroom-unlock/PaidRoomBareAOT.c
+          file dist/PaidRoomUnlock.dylib
+          llvm-objdump --macho --private-headers dist/PaidRoomUnlock.dylib | head -60 || true
+
+      - name: Ad-hoc sign dylib (rcodesign)
+        run: |
+          set -eux
+          curl -sSL -o rc.tgz 'https://github.com/indygreg/apple-platform-rs/releases/download/apple-codesign%2F0.29.0/apple-codesign-0.29.0-x86_64-unknown-linux-musl.tar.gz'
+          tar xzf rc.tgz
+          RC=$(find . -name rcodesign -type f | head -1)
+          chmod +x "$RC"
+          "$RC" sign dist/PaidRoomUnlock.dylib
+          ls -l dist
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: paidroom-unlock-dylib
+          path: |
+            dist/PaidRoomUnlock.dylib
+            paidroom-unlock/offsets.h
+            paidroom-unlock/frida/offsets.js
+            paidroom-unlock/frida/paidroom.js
+          retention-days: 14
