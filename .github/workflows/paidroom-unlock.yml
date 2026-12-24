@@ -23,12 +23,22 @@ jobs:
       - uses: actions/checkout@v4
 
       - name: Install build deps
+        timeout-minutes: 15
         run: |
           set -eux
-          sudo apt-get update -qq
-          sudo apt-get install -y -qq clang lld llvm file python3 python3-pyelftools \
-            python3-requests cmake ninja-build build-essential pkg-config \
-            libicu-dev libcapstone-dev git curl
+          export DEBIAN_FRONTEND=noninteractive
+          python3 -m pip install --break-system-packages -q pyelftools requests || true
+          need=""
+          for p in libicu-dev libcapstone-dev; do
+            dpkg -s "$p" >/dev/null 2>&1 || need="$need $p"
+          done
+          if [ -n "$need" ]; then
+            timeout 240 sudo apt-get install -y -qq $need || {
+              timeout 180 sudo apt-get update -qq -o Acquire::http::Timeout=20 -o Acquire::Retries=1
+              timeout 240 sudo apt-get install -y -qq $need
+            }
+          fi
+          command -v clang lld cmake ninja g++ curl llvm-objdump
 
       - name: Clone blutter-ios and prebuild Dart VM analyzer
         run: |
