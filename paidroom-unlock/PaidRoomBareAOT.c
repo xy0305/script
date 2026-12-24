@@ -3,14 +3,17 @@
 //             -Wl,-undefined,dynamic_lookup -Wl,-platform_version,ios,13.0,13.0
 // 作用：定位 JYZB.app/Frameworks/App.framework/App 镜像，按 offsets.h 的 RVA
 //       改写 Dart AOT 函数入口（_needPay / 试看倒计时）。
-#include <stdint.h>
-#include <stddef.h>
+/* 交叉编译时没有 iOS SDK 头文件：只用编译器内建类型 */
+typedef __UINT8_TYPE__ uint8_t;
+typedef __UINT32_TYPE__ uint32_t;
+typedef unsigned long uintptr_t;
+typedef __SIZE_TYPE__ size_t;
 
 #if __has_include("offsets.h")
 #include "offsets.h"
 #else
 typedef enum { AOT_PATCH_FALSE = 0, AOT_PATCH_TRUE = 1, AOT_PATCH_NOP = 2 } aot_patch_kind_t;
-typedef struct { const char *name; uint32_t rva; aot_patch_kind_t kind; } aot_patch_t;
+typedef struct { const char *name; unsigned int rva; aot_patch_kind_t kind; } aot_patch_t;
 static const aot_patch_t g_aot_patches[] = { { 0, 0, AOT_PATCH_NOP } };
 #endif
 

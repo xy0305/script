@@ -15,7 +15,7 @@
 #include "offsets.h"
 #else
 typedef enum { AOT_PATCH_FALSE = 0, AOT_PATCH_TRUE = 1, AOT_PATCH_NOP = 2 } aot_patch_kind_t;
-typedef struct { const char *name; uint32_t rva; aot_patch_kind_t kind; } aot_patch_t;
+typedef struct { const char *name; unsigned int rva; aot_patch_kind_t kind; } aot_patch_t;
 static const aot_patch_t g_aot_patches[] = { { NULL, 0, AOT_PATCH_NOP } };
 #endif
 

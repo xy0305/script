@@ -30,11 +30,12 @@ TARGETS = [
     ("_needPay",               r"_needPay(?:@\d+)?",              "false"),
     ("n3edPay",               r"n3edPay(?:@\d+)?",              "false"),
     ("isPreviewExpired2",     r"isPreviewExpired2(?:@\d+)?",    "false"),
+    ("isPreviewExpired",      r"isPreviewExpired(?:@\d+)?",     "false"),
     ("isPreviewFinishedFor",  r"isPreviewFinishedFor(?:@\d+)?", "false"),
     ("isPreviewing2",         r"isPreviewing2(?:@\d+)?",        "true"),
     ("isPreviewingFor",       r"isPreviewingFor(?:@\d+)?",      "true"),
     ("_updatePreviewCountdown", r"_updatePreviewCountdown(?:@\d+)?", "nop"),
-    ("schedulePreviewUpdate", r"schedulePreviewUpdate(?:@\d+)?", "nop"),
+    ("_startPreviewTimer",    r"_startPreviewTimer(?:@\d+)?",   "nop"),
 ]
 
 SUFFIXES = (".txt", ".asm", ".s", ".dis", ".log", ".dart", ".json")
@@ -190,9 +191,8 @@ def write_outputs(chosen, out_dir):
 
     with open(header, "w") as f:
         f.write("#ifndef PAIDROOM_OFFSETS_H\n#define PAIDROOM_OFFSETS_H\n")
-        f.write("#include <stdint.h>\n")
         f.write("typedef enum { AOT_PATCH_FALSE = 0, AOT_PATCH_TRUE = 1, AOT_PATCH_NOP = 2 } aot_patch_kind_t;\n")
-        f.write("typedef struct { const char *name; uint32_t rva; aot_patch_kind_t kind; } aot_patch_t;\n")
+        f.write("typedef struct { const char *name; unsigned int rva; aot_patch_kind_t kind; } aot_patch_t;\n")
         f.write("static const aot_patch_t g_aot_patches[] = {\n")
         for name, rva, kind in chosen:
             k = {"false": "AOT_PATCH_FALSE", "true": "AOT_PATCH_TRUE", "nop": "AOT_PATCH_NOP"}[kind]
